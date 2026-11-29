@@ -73,6 +73,135 @@ def test_online_holder_named_for_slot_is_conflict():
     assert {r["id"] for r in out["report"] if r["kind"] == "conflict"} == {1, 2}
 
 
+NAME2 = "MIPBE-SSPLM-N31-R20R-CRSW2"
+
+
+def twin(serial="SN12345", tenant=5, other_tenant=None):
+    """A device and its duplicate record holding the slot (same name, serial, tenant)."""
+    a = dict(dev(1, NAME2), serial=serial, tenant_id=tenant)
+    b = dict(dev(2, NAME2.lower(), 1, 20, face="rear"), serial=serial.lower(),
+             tenant_id=other_tenant if other_tenant is not None else tenant)
+    return [a, b]
+
+
+def confirm(x):
+    """Probe that positively confirms the duplicate (id 2) is still in the slot."""
+    return {"exists": True, "name": NAME2, "rack_id": 1, "position": 20, "face": "rear"} \
+        if x["id"] == 2 else None
+
+
+def test_confirmed_duplicate_holding_slot_is_settled_without_report():
+    """A confirmed same-tenant duplicate must not conflict with itself."""
+    out = plan(twin(), RACKS, probe=confirm)
+    assert out["actions"] == [] and out["report"] == []
+
+
+def test_unconfirmed_probe_keeps_the_conflict():
+    """Probe failure or empty data is unknown: report the conflict as before."""
+    def boom(x):
+        raise RuntimeError("netbox down")
+    for probe in (None, lambda x: None, boom):
+        out = plan(twin(), RACKS, probe=probe)
+        assert {r["id"] for r in out["report"] if r["kind"] == "conflict"} == {1, 2}
+
+
+def test_probe_without_face_is_not_a_confirmation():
+    """A live probe that reports no face cannot confirm the exact (front) slot."""
+    name = "MIPBE-SSPLM-N31-R20-CRSW3"
+    a = dict(dev(1, name), serial="SN9", tenant_id=5)
+    b = dict(dev(2, name, 1, 20, face="front"), serial="SN9", tenant_id=5)
+    live = {"exists": True, "name": name, "rack_id": 1, "position": 20, "face": None}
+    out = plan([a, b], RACKS, probe=lambda x: live if x["id"] == 2 else None)
+    assert {r["id"] for r in out["report"] if r["kind"] == "conflict"} == {1, 2}
+
+
+def test_other_tenant_or_unknown_tenant_same_serial_still_conflicts():
+    """A same-name/serial record in another (or unknown) tenant is not a duplicate."""
+    for devs in (twin(tenant=5, other_tenant=6), twin(tenant=None)):
+        out = plan(devs, RACKS, probe=confirm)
+        assert {r["id"] for r in out["report"] if r["kind"] == "conflict"} == {1, 2}
+
+
+def test_duplicate_deleted_at_probe_time_does_not_block_placement():
+    """A duplicate deleted since the list was read frees its slot for the request."""
+    out = plan(twin(), RACKS, probe=lambda x: {"exists": False} if x["id"] == 2 else None)
+    assert [(a["op"], a["id"], a["to"]) for a in out["actions"]] == [("place", 1, (1, 20, "rear"))]
+    assert out["report"] == []
+
+
+def test_moved_or_renamed_duplicate_takes_the_normal_holder_path():
+    """Not a positive 'still here': the duplicate is a normal holder, as before the fix."""
+    moved = {"exists": True, "name": NAME2, "rack_id": 1, "position": 30, "face": "rear"}
+    other_rack = dict(moved, rack_id=2, position=20)
+    renamed = dict(moved, name="MIPBE-SSPLM-N31-R40-OTHER", position=20)
+    for live in (moved, other_rack, renamed):
+        out = plan(twin(), RACKS, probe=lambda x, v=live: v if x["id"] == 2 else None)
+        assert [a["id"] for a in out["actions"] if a["op"] == "place"] == [1]
+        assert out["report"] == []
+
+
+def test_misplaced_or_overlapping_duplicate_is_moved_not_assumed_in_place():
+    """A duplicate only settles the request at exactly the wanted rack/RU/face.
+
+    One overlapping the slot (other face, taller) is a normal holder, so it is moved
+    to the named slot; the request is never silently settled with nothing racked.
+    """
+    base = dict(dev(1, NAME2), serial="SN12345", tenant_id=5)
+    racks = RACKS + [{"id": 2, "name": "N32", "u_height": 48, "site_id": 10, "tenant_id": None}]
+
+    def dup(pos, face, rack=1, h=1):
+        return dict(dev(2, NAME2, rack, pos, face=face, h=h), serial="SN12345", tenant_id=5)
+
+    for other, want_actions in ((dup(20, "front"), [("move", 2)]),    # other face, same U
+                                (dup(19, "rear", h=2), [("move", 2)]),  # taller, one U below
+                                (dup(20, "rear", rack=2), [("place", 1)])):  # other rack: free slot
+        live = {"exists": True, "name": NAME2, "rack_id": other["rack_id"],
+                "position": other["position"], "face": other["face"]}
+        for probe in (lambda x, v=live: v if x["id"] == 2 else None, None):
+            out = plan([dict(base), other], racks, probe=probe)
+            assert [(a["op"], a["id"]) for a in out["actions"]] == want_actions
+            assert out["actions"][0]["to"] == (1, 20, "rear")
+            assert out["report"] == []
+
+
+def test_overlapping_duplicate_that_cannot_move_is_reported_not_assumed_in_place():
+    """A confirmed duplicate on the other face that cannot move must not settle the request."""
+    other = dict(dev(2, NAME2, 1, 20, face="front"), serial="SN12345", tenant_id=5,
+                 controller="MIPBE-SSPLM-N31-R30-X")  # name/controller disagree: refused
+    live = {"exists": True, "name": NAME2, "rack_id": 1, "position": 20, "face": "front"}
+    out = plan([dict(dev(1, NAME2), serial="SN12345", tenant_id=5), other], RACKS,
+               probe=lambda x: live if x["id"] == 2 else None)
+    assert out["actions"] == []
+    assert {r["id"] for r in out["report"]} == {1, 2}
+
+
+def test_same_name_different_serial_still_conflicts():
+    """A name alone is not identity: distinct same-name devices still conflict."""
+    name = "MIPBE-SSPLM-N31-R20R-CRSW2"
+    out = plan([dict(dev(1, name), serial="SN12345", tenant_id=5),
+                dict(dev(2, name, 1, 20, face="rear"), serial="SN99999", tenant_id=5)], RACKS,
+               probe=confirm)
+    assert {r["id"] for r in out["report"] if r["kind"] == "conflict"} == {1, 2}
+
+
+def test_duplicate_plus_real_holder_still_reports_real_conflict():
+    """Excluding the duplicate must not hide a different holder in another cell."""
+    name = "MIPBE-SSPLM-N31-R20-BIG"
+    out = plan([dict(dev(1, name, h=2), serial="SN12345", tenant_id=5),
+                dict(dev(2, name, 1, 20, h=1), serial="SN12345", tenant_id=5),
+                dev(3, "MIPBE-SSPLM-N31-R21-OTHER", 1, 21)], RACKS,
+               probe=lambda x: {"exists": True, "name": name, "rack_id": 1, "position": 20,
+                                "face": "front"} if x["id"] == 2 else None)
+    assert {r["id"] for r in out["report"] if r["kind"] == "conflict"} == {1, 3}
+
+
+def test_different_device_named_for_held_slot_still_conflicts():
+    """Genuinely different devices claiming one slot are still reported."""
+    out = plan([dev(1, "MIPBE-SSPLM-N31-R20R-CRSW1"),
+                dev(2, "MIPBE-SSPLM-N31-R20R-CRSW2", 1, 20, face="rear")], RACKS)
+    assert {r["id"] for r in out["report"] if r["kind"] == "conflict"} == {1, 2}
+
+
 def test_unnamed_online_holder_blocks_and_is_kept():
     out = plan([dev(1, "MIPBE-SSPLM-N31-R20-A"), dev(2, "manual-box", 1, 20)], RACKS)
     assert out["actions"] == []
