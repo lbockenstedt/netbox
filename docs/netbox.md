@@ -251,7 +251,12 @@ backend), `TENANT` the tenant group. A trailing `R` on the RU means **rear**.
   a conflict, `settle()` invokes a live occupant re-query (`probe(h)`): if NetBox
   reveals the occupant was deleted, unracked, or moved elsewhere, the slot is
   cleared and the device placed without conflict. Genuine conflicts (distinct
-  device IDs both online and named for the slot) remain reported.
+  device IDs both online and named for the slot) remain reported. A holder that
+  is a duplicate record of the device (same name, same tenant, a shared real
+  serial or MAC) and that the live probe confirms at exactly the wanted rack, RU
+  and face is not a competitor: the device is settled with no action and no
+  report, and the dedupe pass merges the pair. A probe that fails, is empty or
+  finds the duplicate elsewhere leaves it a normal holder.
 - **Half-width chassis** (two per U, e.g. Aruba CX 9004): a device type is
   half-width when its comments say `half-width` or the model is a known one
   (9004), **or** the name carries `H` after the RU (`R43H`). Devices naming the
