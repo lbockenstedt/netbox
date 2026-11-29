@@ -27,6 +27,9 @@ import re
 import time as _time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from netbox_dedupe import DedupeMixin
+from netbox_sync import SyncMixin
+
 logger = logging.getLogger("netbox.autorack")
 
 _NAME_RE = re.compile(
@@ -75,6 +78,33 @@ def is_half_width(model: Any, comments: Any = "") -> bool:
     device type is marked '[half-width]' in its comments (the LLM spec writes
     it) or is a known half-width model."""
     return bool(_HALF_WIDTH_RE.search(f"{model or ''} {comments or ''}"))
+
+
+class _Identity(DedupeMixin):
+    """Dedupe's own serial/MAC normalisers, so "same device" means what dedupe means."""
+
+    _norm_mac = staticmethod(SyncMixin._norm_mac)
+
+
+_IDENT = _Identity()
+
+
+def is_duplicate_record(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when two records are one device: same tenant, same name, shared real serial or MAC.
+
+    Tenant ids must both be known and equal (an unscoped sweep spans tenants). A name alone is not identity (dedupe merges on serial/MAC keys), so two
+    distinct devices that share a name still conflict.
+    """
+    # Same known tenant, so a record in another tenant never suppresses a conflict.
+    if a.get("tenant_id") is None or a.get("tenant_id") != b.get("tenant_id"):
+        return False
+    # Names must match (case-insensitive).
+    if str(a.get("name") or "").upper() != str(b.get("name") or "").upper():
+        return False
+    # Then a shared real serial or MAC, the keys dedupe merges on.
+    sa, sb = _IDENT._real_serial(a.get("serial")), _IDENT._real_serial(b.get("serial"))
+    ma, mb = _IDENT._real_mac(a.get("mac")), _IDENT._real_mac(b.get("mac"))
+    return bool((sa and sa == sb) or (ma and ma == mb))
 
 
 def rack_request(d: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -211,6 +241,7 @@ def plan(devices: List[Dict[str, Any]], racks: List[Dict[str, Any]],
     report: List[Dict[str, Any]] = []
     state: Dict[Any, str] = {}  # id -> ok | failed
     probed: Dict[Any, Dict[str, Any]] = {}
+    queued: set = set()  # ids with a place/move queued: their simulated slot is the plan's truth
 
     def fresh(h):
         if h["id"] not in probed:
@@ -248,6 +279,24 @@ def plan(devices: List[Dict[str, Any]], racks: List[Dict[str, Any]],
         if holder:
             rec["holder"] = holder["name"]
         report.append(rec)
+
+    def still_holds_slot(x):
+        """Live-probe a duplicate holder: True (confirmed at its slot), False (deleted:
+        its own cells are freed) or None (anything else: a normal holder, occ untouched)."""
+        if x["id"] in queued:
+            return True  # its slot is a queued placement; a live re-probe would see the old state
+        info = fresh(x)
+        if info.get("exists") is False:
+            free(x["id"])  # frees only cells it still owns, never another record's
+            state[x["id"]] = "ok"
+            want[x["id"]] = None
+            return False
+        pos = info.get("position")
+        same = (info.get("exists") is True and info.get("rack_id") and pos is not None
+                and info.get("face")  # an unreported face is unknown, not front
+                and (info["rack_id"], int(pos), info["face"]) == cur.get(x["id"])
+                and str(info.get("name") or "").upper() == str(x["name"]).upper())
+        return True if same else None
 
     def settle(d, depth, stack) -> bool:
         did = d["id"]
@@ -287,7 +336,23 @@ def plan(devices: List[Dict[str, Any]], racks: List[Dict[str, Any]],
                 hid = occ.get(c)
                 if hid is not None and hid != did and by_id[hid] not in holders:
                     holders.append(by_id[hid])
+            # A duplicate record of this same device (same name and serial/MAC)
+            # is not a competitor; dedupe merges the pair.
+            # Only a duplicate sitting at exactly the requested rack/RU/face counts;
+            # one that merely overlaps the slot (other face, taller) stays a normal holder.
+            dups = [x for x in holders if cur.get(x["id"]) == w and is_duplicate_record(d, x)]
+            # The list snapshot may be stale: live-probe each duplicate. Only a
+            # positive confirmation counts; an unknown result keeps it a normal holder.
+            verdict = {x["id"]: still_holds_slot(x) for x in dups}
+            holders = [x for x in holders if x not in dups or verdict[x["id"]] is None]
+            confirmed = [x for x in dups if verdict[x["id"]]]
             if not holders:
+                if confirmed:
+                    # Only our own duplicate is there: settled, no action, no conflict.
+                    state[did] = "ok"
+                    return True
+                if dups:
+                    continue  # duplicates left the slot; re-scan it
                 break
             h = holders[0]
             if h.get("host") and h["host"] == d["name"]:
@@ -308,7 +373,7 @@ def plan(devices: List[Dict[str, Any]], racks: List[Dict[str, Any]],
                 p = parse_rack_name(newname)
                 r, _ = resolve_rack(p, racks, h.get("site_id"), h.get("tenant_id")) if p else (None, "")
                 want[h["id"]] = (r["id"], p["ru"], p["face"]) if r else None
-            if info and "rack_id" in info:
+            if info and "rack_id" in info and h["id"] not in queued:
                 new_rack = info.get("rack_id")
                 new_pos = info.get("position")
                 new_face = info.get("face") or "front"
@@ -345,6 +410,7 @@ def plan(devices: List[Dict[str, Any]], racks: List[Dict[str, Any]],
         cur[did] = w
         actions.append({"op": "move" if old else "place", "id": did, "name": d["name"],
                         "from": old, "to": w})
+        queued.add(did)
         state[did] = "ok"
         return True
 
@@ -417,7 +483,8 @@ class AutoRackMixin:
             up = online.get(nm.lower().split(".", 1)[0])
             half = is_half_width(dt.get("model"), dt.get("comments"))
             devices.append({
-                "id": r["id"], "name": nm,
+                "id": r["id"], "name": nm, "serial": r.get("serial"),
+                "mac": (r.get("custom_fields") or {}).get("mac_address"),
                 "tenant": (r.get("tenant") or {}).get("slug") or "",
                 "site_id": (r.get("site") or {}).get("id"),
                 "tenant_id": (r.get("tenant") or {}).get("id"),
