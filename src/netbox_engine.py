@@ -214,7 +214,15 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         NetBox, the very next sync tick re-resolves it instead of failing for up
         to the full TTL. TTL-only expiry (there is no site/role mutation command
         to invalidate against). Best-effort: on fetch error, returns None
-        without caching (so a transient API blip retries next call)."""
+        without caching (so a transient API blip retries next call).
+
+        Handles two failure classes gracefully:
+        - Transient network errors (ConnectionError, RemoteDisconnected, etc.): logged
+          at WARNING, returns None, not cached.
+        - Permanent 400 Bad Request (e.g. "already exists"): logged at DEBUG, returns
+          None, not cached. These are expected when a duplicate-create attempt hits
+          NetBox's uniqueness constraint; the object already exists so the caller
+          can proceed."""
         # time is imported lazily; only used for cache timestamps.
         import time as _time
         # Normalise the slug so "Lab" and "lab " share one cache entry.
@@ -236,8 +244,14 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         try:
             value = fetch()
         except Exception as e:  # noqa: BLE001 — don't poison cache on transient error
-            # Transient API error: log it and do not cache the failure.
-            logger.warning("ref-cache %s lookup failed: %s", key, e)
+            # A 400 Bad Request for a duplicate resource is expected (the object
+            # already exists); log at DEBUG to avoid log noise. All other errors
+            # (connection failures, timeouts, 5xx) are transient — log at WARNING.
+            err_str = str(e)
+            if "400" in err_str or "Bad Request" in err_str:
+                logger.debug("ref-cache %s lookup returned 400: %s", key, e)
+            else:
+                logger.warning("ref-cache %s lookup failed: %s", key, e)
             return None
         # Store the result (including None) with the current time.
         entry[key] = {"ts": _time.time(), "value": value}
