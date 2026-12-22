@@ -110,7 +110,7 @@ The module connects to the Lab Manager Hub over an outbound TLS/WebSocket tunnel
 | `NETBOX_REPLACE_RESERVATION_MAC` | `netbox_static_reservations.replace_reservation_mac` | The "Use new MAC" button: moves one reservation and its interface MAC to the new MAC now; skips the waits, keeps every other check and the rollback. |
 | `NETBOX_DOC_VM` | `create_vm_entry` | Creates or updates a virtual machine entry with primary IP. |
 | `NETBOX_GET_TENANTS` | `get_tenants` | Lists all tenants configured in NetBox. |
-| `NETBOX_MIGRATE_TENANT` | `migrate_tenant` | Reassigns all DCIM/IPAM/VM objects from source to target tenant. |
+| `NETBOX_MIGRATE_TENANT` | `migrate_tenant` | Reassigns DCIM/IPAM/VM objects from source to target tenant; keeps the source and reports a partial result if an object listing or move fails. |
 | `NETBOX_TENANT_VMID_RANGE` | `get_tenant_vmid_range` | Queries tenant `vmid_start`/`vmid_end` and allocated VMIDs. |
 | `NETBOX_SYNC_DHCP` | `_kea_sync_loop` / `get_dhcp_prefixes` | Pushes NetBox subnets and router options to Kea DHCP agent. |
 | `NETBOX_SYNC_VMS` | `sync_vms` | Synchronizes Proxmox VM inventories into NetBox. |

@@ -373,11 +373,12 @@ class TenancyMixin:
                     endpoint = getattr(getattr(self.nb, app), model)
                 except AttributeError:
                     continue  # model not present in this NetBox build
-                # List the source tenant's objects of this type; skip types that cannot filter.
+                # A failed listing cannot establish that the source is empty.
                 try:
                     recs = list(endpoint.filter(tenant_id=src.id))
-                except Exception as e:  # noqa: BLE001 - some models reject tenant_id
+                except Exception as e:  # noqa: BLE001 - keep the source on unknown results
                     logger.debug("migrate_tenant: filter %s failed: %s", label, e)
+                    errors[label] = f"listing failed: {e}"
                     continue
                 # Reassign each object; one failure is recorded and does not stop the rest.
                 cnt = 0
