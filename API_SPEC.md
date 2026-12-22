@@ -105,6 +105,8 @@ The NetBox Spoke integrates Lab Manager with NetBox to maintain the authoritativ
   - **Errors**: unknown site/type/role/tenant slug → `{"status": "ERROR",
     "message": "<X> '<slug>' not found"}`.
 
+- **`NETBOX_SET_DEVICE_TENANT`** — Conditionally move a device using `device_id`, `expected_tenant_id` (an ID or null) and `target_tenant_id`. Requires NetBox 4.6+ and a detail ETag; a changed device returns a conflict without retrying. Older spokes return `Unknown command`. This does not serialize changes to the source device's ownership.
+
 ### Synchronization
 - **`NETBOX_SYNC_DHCP`**
   - **Purpose**: Triggers an immediate synchronization of DHCP prefixes from NetBox to the KEA DHCP server.
@@ -269,6 +271,10 @@ optional **`tenant_group`** slug alongside the existing `tenant` slug.
 `?tenant_group=` query filter, which unions the group and its sub-groups
 server-side. Sending neither is unscoped (all tenants), exactly as before — so
 an older hub that never sends `tenant_group` is unaffected.
+For internal audits, `NETBOX_GET_DEVICES` also accepts `include_tenant: true`,
+which adds each device's actual `tenant_id` and `tenant_slug` (null and `""`
+when unassigned). Older spokes omit these fields; callers must treat missing
+or invalid ownership metadata as unknown, not as an unassigned device.
 
 - **`NETBOX_COUNT`**
   - **Purpose**: A tenant's device, prefix and IP-address counts for the hub's

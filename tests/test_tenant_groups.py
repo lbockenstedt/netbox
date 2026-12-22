@@ -148,6 +148,32 @@ def test_tenant_group_supersedes_tenant(method, path):
     assert "tenant" not in params
 
 
+def test_device_list_tenant_metadata_is_opt_in_and_reports_actual_owner():
+    rows = {"/api/dcim/devices/": [
+        {"id": 7, "name": "switch", "tenant": {"id": 12, "slug": "child"}},
+        {"id": 8, "name": "unassigned", "tenant": None},
+    ]}
+    eng = _engine(rows)
+    ordinary = eng.get_devices(tenant_group="parent")
+    assert "tenant_id" not in ordinary["devices"][0]
+    assert "tenant_slug" not in ordinary["devices"][0]
+    audit = eng.get_devices(tenant_group="parent", include_tenant=True)
+    assert audit["status"] == "SUCCESS"
+    assert [(d["tenant_id"], d["tenant_slug"]) for d in audit["devices"]] == [
+        (12, "child"), (None, "")]
+
+
+@pytest.mark.parametrize("tenant", [{}, {"id": 12}, {"id": True, "slug": "child"}])
+def test_device_list_rejects_malformed_tenant_metadata(tenant):
+    rows = {"/api/dcim/devices/": [{"id": 7, "name": "switch", "tenant": tenant}]}
+    assert _engine(rows).get_devices(include_tenant=True)["status"] == "ERROR"
+
+
+def test_device_list_rejects_missing_tenant_metadata():
+    rows = {"/api/dcim/devices/": [{"id": 7, "name": "switch"}]}
+    assert _engine(rows).get_devices(include_tenant=True)["status"] == "ERROR"
+
+
 @pytest.mark.parametrize("method,path", _LIST_CASES)
 def test_plain_tenant_filter_unchanged(method, path):
     eng = _engine({})

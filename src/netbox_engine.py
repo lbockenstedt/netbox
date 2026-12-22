@@ -311,6 +311,21 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         # Parsed JSON body.
         return resp.json()
 
+    def _api_get_with_headers(self, path: str):
+        """Return a detail response and its headers from the authenticated session."""
+        url = self.url.rstrip("/") + path
+        with _background_turn(), _netbox_http_sem:
+            response = self.nb.http_session.get(url, timeout=_NETBOX_API_TIMEOUT)
+        response.raise_for_status()
+        return response.json(), response.headers
+
+    def _api_patch_with_etag(self, path: str, body: dict, etag: str):
+        """Patch a detail resource using the exact ETag from its preceding GET."""
+        url = self.url.rstrip("/") + path
+        with _background_turn(), _netbox_http_sem:
+            return self.nb.http_session.patch(url, json=body, headers={"If-Match": etag},
+                                              timeout=_NETBOX_API_TIMEOUT)
+
     def _api_get_all(self, path: str, params: dict = None,
                      max_pages: int = 200, meta: dict = None) -> list:
         """Paginated GET that follows NetBox ``next`` links until exhausted.

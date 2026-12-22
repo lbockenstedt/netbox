@@ -662,7 +662,7 @@ class NetboxSpoke(BaseSpoke):
     _PICKLIST_MUTATIONS = frozenset({
         "NETBOX_ADD_RACK", "NETBOX_UPDATE_RACK", "NETBOX_DELETE_RACK",
         "NETBOX_ADD_DEVICE", "NETBOX_CLAIM_DEVICE", "NETBOX_DELETE_DEVICE",
-        "NETBOX_UPDATE_DEVICE", "NETBOX_ALLOCATE_PREFIX", "NETBOX_CLAIM_PREFIX",
+        "NETBOX_UPDATE_DEVICE", "NETBOX_SET_DEVICE_TENANT", "NETBOX_ALLOCATE_PREFIX", "NETBOX_CLAIM_PREFIX",
         "NETBOX_UPDATE_PREFIX", "NETBOX_DELETE_PREFIX", "NETBOX_ALLOCATE_IP",
         "NETBOX_RELEASE_IP", "NETBOX_UPDATE_IP", "NETBOX_UPDATE_IP_ADDR",
         "NETBOX_DOC_VM", "NETBOX_SYNC_DHCP", "NETBOX_SYNC_VMS",
@@ -1160,12 +1160,13 @@ class NetboxSpoke(BaseSpoke):
 
         # List devices.
         if normalized == "NETBOX_GET_DEVICES":
+            include_tenant = data.get("include_tenant") is True
             return await self._run_list(
                 f"GET_DEVICES|{data.get('site')}|{data.get('rack')}|{data.get('tenant')}"
-                f"|{data.get('tenant_group')}",
+                f"|{data.get('tenant_group')}|{include_tenant}",
                 self.engine.get_devices, site=data.get("site"),
                 rack=data.get("rack"), tenant=data.get("tenant"),
-                tenant_group=data.get("tenant_group"))
+                tenant_group=data.get("tenant_group"), include_tenant=include_tenant)
 
         # List cables.
         if normalized == "NETBOX_GET_CABLES":
@@ -1261,6 +1262,14 @@ class NetboxSpoke(BaseSpoke):
                 status=data.get("status"),
                 rack_name=data.get("rack"),
                 rack_unit=int(data["rack_unit"]) if data.get("rack_unit") not in (None, "") else None,
+            )
+
+        if normalized == "NETBOX_SET_DEVICE_TENANT":
+            if "expected_tenant_id" not in data:
+                return {"status": "ERROR", "code": "invalid_input", "message": "expected_tenant_id is required"}
+            return await self._run_sync(
+                self.engine.set_device_tenant_if_match,
+                data.get("device_id"), data["expected_tenant_id"], data.get("target_tenant_id"),
             )
 
         # List prefixes.

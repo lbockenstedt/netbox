@@ -10,6 +10,9 @@ import time
 from pathlib import Path
 # Type hints.
 from typing import Any, Dict, List, Optional
+from collections.abc import Mapping
+
+import requests
 
 # Shares the engine's logger name so all engine messages go to one place.
 logger = logging.getLogger("NetboxEngine")
@@ -221,7 +224,8 @@ class DcimMixin:
 
     def get_devices(self, site: Optional[str] = None, rack: Optional[str] = None,
                     tenant: Optional[str] = None,
-                    tenant_group: Optional[str] = None) -> Dict[str, Any]:
+                    tenant_group: Optional[str] = None,
+                    include_tenant: bool = False) -> Dict[str, Any]:
         """Retrieve devices filtered optionally by site, rack, tenant or tenant group.
 
         ``tenant_group`` supersedes ``tenant`` and unions every tenant in the
@@ -258,6 +262,18 @@ class DcimMixin:
                     "serial": d.get("serial") or "",
                     "mac": str((d.get("custom_fields") or {}).get("mac_address") or ""),
                 })
+                if include_tenant:
+                    if "tenant" not in d:
+                        raise ValueError("device response omitted tenant")
+                    owner = d["tenant"]
+                    if owner is None:
+                        devices[-1].update({"tenant_id": None, "tenant_slug": ""})
+                    elif (isinstance(owner, dict) and type(owner.get("id")) is int
+                          and owner["id"] > 0 and isinstance(owner.get("slug"), str)
+                          and owner["slug"]):
+                        devices[-1].update({"tenant_id": owner["id"], "tenant_slug": owner["slug"]})
+                    else:
+                        raise ValueError("device response has invalid tenant")
             # All devices.
             return {"status": "SUCCESS", "devices": devices}
         except Exception as e:
@@ -1420,6 +1436,82 @@ class DcimMixin:
             # Log and return the error.
             logger.error(f"update_device failed: {e}")
             return {"status": "ERROR", "message": str(e)}
+
+    def _invalidate_search_inventory(self) -> None:
+        """Discard cached searches and detach snapshots currently being built."""
+        lock = self.__dict__.setdefault("_search_inv_lock", threading.Lock())
+        with lock:
+            self.__dict__["_search_inv_cache"] = {}
+
+    def set_device_tenant_if_match(self, device_id: int, expected_tenant_id: Optional[int],
+                                   target_tenant_id: int) -> Dict[str, Any]:
+        """Set a device tenant only if its observed NetBox state has not changed."""
+        if (type(device_id) is not int or device_id <= 0
+                or type(target_tenant_id) is not int or target_tenant_id <= 0
+                or (expected_tenant_id is not None
+                    and (type(expected_tenant_id) is not int or expected_tenant_id <= 0))):
+            return {"status": "ERROR", "code": "invalid_input", "message": "Invalid device or tenant ID"}
+        path = f"/api/dcim/devices/{device_id}/"
+        self._device_cache()
+        try:
+            row, headers = self._api_get_with_headers(path)
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("conditional device tenant read failed: %s", exc)
+            return {"status": "ERROR", "code": "read_failed", "message": "Device read failed"}
+        if not isinstance(headers, Mapping):
+            return {"status": "ERROR", "code": "invalid_response", "message": "Invalid response headers"}
+        raw_version = headers.get("API-Version")
+        etag = headers.get("ETag")
+        version = (re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", raw_version.strip())
+                   if isinstance(raw_version, str) else None)
+        if (not version or tuple(map(int, version.groups())) < (4, 6)
+                or not isinstance(etag, str) or not re.fullmatch(r'(?:W/)?"[^"\r\n]+"', etag)):
+            return {"status": "ERROR", "code": "unsupported",
+                    "message": "NetBox 4.6 or later with a detail ETag is required"}
+        if (not isinstance(row, dict) or type(row.get("id")) is not int
+                or row["id"] != device_id or "tenant" not in row):
+            return {"status": "ERROR", "code": "invalid_response", "message": "Invalid device response"}
+        tenant = row["tenant"]
+        if tenant is None:
+            current = None
+        elif isinstance(tenant, dict) and type(tenant.get("id")) is int and tenant["id"] > 0:
+            current = tenant["id"]
+        else:
+            return {"status": "ERROR", "code": "invalid_response", "message": "Invalid device tenant"}
+        if current == target_tenant_id:
+            return {"status": "SUCCESS", "changed": False, "tenant_id": current}
+        if current != expected_tenant_id:
+            return {"status": "ERROR", "code": "tenant_changed",
+                    "message": "Device tenant no longer matches the expected tenant"}
+        self._invalidate_search_inventory()
+        try:
+            response = self._api_patch_with_etag(path, {"tenant": target_tenant_id}, etag)
+        except requests.RequestException as exc:
+            self._drop_device_cache()
+            logger.warning("conditional device tenant update outcome unknown: %s", exc)
+            return {"status": "ERROR", "code": "outcome_unknown", "message": "Device update outcome unknown"}
+        finally:
+            self._invalidate_search_inventory()
+        if response.status_code == 412:
+            self._drop_device_cache()
+            return {"status": "ERROR", "code": "conflict", "message": "Device changed; re-read before retrying"}
+        if response.status_code >= 500 or (response.ok and response.status_code != 200):
+            self._drop_device_cache()
+            return {"status": "ERROR", "code": "outcome_unknown", "message": "Device update outcome unknown"}
+        if not response.ok:
+            self._drop_device_cache()
+            return {"status": "ERROR", "code": "update_failed",
+                    "message": f"NetBox returned HTTP {response.status_code}"}
+        try:
+            updated = response.json()
+        except ValueError:
+            updated = None
+        if (not isinstance(updated, dict) or updated.get("id") != device_id
+                or not isinstance(updated.get("tenant"), dict)
+                or updated["tenant"].get("id") != target_tenant_id):
+            self._drop_device_cache()
+            return {"status": "ERROR", "code": "outcome_unknown", "message": "Device update could not be verified"}
+        return {"status": "SUCCESS", "changed": True, "tenant_id": target_tenant_id}
 
     # ─── Legacy methods ────────────────────────────────────────────────────────
 

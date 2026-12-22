@@ -25,9 +25,10 @@ class _Obj:
     """A minimal stand-in for a pynetbox record: settable custom_fields, save,
     delete, and an arbitrary .id / .interfaces / .primary_ip4."""
 
-    def __init__(self, id=1, custom_fields=None, name=None, address=None):
+    def __init__(self, id=1, custom_fields=None, name=None, address=None, tenant=None):
         self.id = id
         self.name = name
+        self.tenant = tenant
         self.custom_fields = dict(custom_fields or {})
         self.primary_ip4 = None
         self.address = address  # the primary IP a live read shows
@@ -39,6 +40,7 @@ class _Obj:
     def __iter__(self):
         """``dict(record)``: the row a live read returns."""
         yield from {"id": self.id, "name": self.name, "custom_fields": self.custom_fields,
+                    "tenant": self.tenant,
                     "primary_ip4": {"address": self.address} if self.address else None}.items()
 
 
@@ -296,7 +298,8 @@ def test_sync_devices_replace_deletes_owned_absent_tenant_scoped():
     ]
     eng = _engine_with(existing_rows=rows, tenant_obj=_Obj(id=1))
     # The absent device's IP 10.0.0.6 → device 22 fetched + deleted.
-    dev22 = _Obj(id=22, custom_fields={"discovered_from": "opnsense"}, address="10.0.0.6/24")
+    dev22 = _Obj(id=22, custom_fields={"discovered_from": "opnsense"}, address="10.0.0.6/24",
+                 tenant={"id": 1})
     eng.nb.dcim.devices.get.return_value = dev22
     eng.nb.ipam.ip_addresses.get.return_value = _Obj(id=111, custom_fields={})
 
@@ -369,7 +372,7 @@ def test_sync_devices_owned_name_collision_deletes_stale_then_creates():
            "custom_fields": {"discovered_from": "opnsense"}}
     eng = _engine_with(existing_rows=[row], tenant_obj=_Obj(id=1))
     stale = _Obj(id=77, custom_fields={"discovered_from": "opnsense"},
-                 name="device-aabbccddeeff", address="10.0.0.9/24")
+                 name="device-aabbccddeeff", address="10.0.0.9/24", tenant={"id": 1})
     new_dev = _Obj(id=42)
     eng.nb.dcim.devices.get.return_value = stale      # the by-name stale fetch
     eng.nb.dcim.devices.create.return_value = new_dev
@@ -391,6 +394,41 @@ def test_sync_devices_owned_name_collision_deletes_stale_then_creates():
     # New IP created against the new device.
     ik = eng.nb.ipam.ip_addresses.create.call_args.kwargs
     assert ik["address"] == "10.0.0.5/32"
+
+
+def test_sync_devices_does_not_reclaim_device_moved_to_another_tenant():
+    row = {"id": 77, "name": "device-aabbccddeeff",
+           "primary_ip4": {"id": 901, "address": "10.0.0.9/24"},
+           "custom_fields": {"discovered_from": "opnsense"}}
+    eng = _engine_with(existing_rows=[row], tenant_obj=_Obj(id=1))
+    stale = _Obj(id=77, custom_fields={"discovered_from": "opnsense"},
+                 name="device-aabbccddeeff", address="10.0.0.9/24", tenant={"id": 2})
+    eng.nb.dcim.devices.get.return_value = stale
+
+    res = eng.sync_devices(
+        devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff"}],
+        tenant_slug="lrb", replace=False, defaults={})
+
+    assert res["errors"] == 1
+    stale.delete.assert_not_called()
+    eng.nb.dcim.devices.create.assert_not_called()
+
+
+def test_unscoped_sync_never_reclaims_a_tenant_device():
+    row = {"id": 77, "name": "device-aabbccddeeff",
+           "primary_ip4": {"id": 901, "address": "10.0.0.9/24"},
+           "tenant": {"id": 1, "slug": "lrb"},
+           "custom_fields": {"discovered_from": "opnsense"}}
+    eng = _engine_with(existing_rows=[row])
+    stale = _Obj(id=77, custom_fields={"discovered_from": "opnsense"},
+                 name="device-aabbccddeeff", address="10.0.0.9/24", tenant={"id": 1})
+    eng.nb.dcim.devices.get.return_value = stale
+
+    res = eng.sync_devices(devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff"}])
+
+    assert res["errors"] == 1
+    stale.delete.assert_not_called()
+    eng.nb.dcim.devices.create.assert_not_called()
 
 
 def test_sync_devices_unowned_name_collision_uniquifies_does_not_clobber():
@@ -429,7 +467,7 @@ def test_sync_devices_no_ip_owned_device_indexed_by_name():
            "primary_ip4": None, "custom_fields": {"discovered_from": "opnsense"}}
     eng = _engine_with(existing_rows=[row], tenant_obj=_Obj(id=1))
     stale = _Obj(id=99, custom_fields={"discovered_from": "opnsense"},
-                 name="device-aabbccddeeff")
+                 name="device-aabbccddeeff", tenant={"id": 1})
     eng.nb.dcim.devices.get.return_value = stale
     eng.nb.dcim.devices.create.return_value = _Obj(id=42)
     eng.nb.ipam.ip_addresses.create.return_value = _Obj(id=555)
@@ -708,7 +746,7 @@ def test_sync_devices_nw_replace_delete_skips_opnsense_owned():
     ]
     eng = _engine_with(existing_rows=rows, tenant_obj=_Obj(id=1))
     dev22 = _Obj(id=22, custom_fields={"discovered_from": "Network Devices"},
-                 address="10.0.0.6/24")
+                 address="10.0.0.6/24", tenant={"id": 1})
     eng.nb.dcim.devices.get.return_value = dev22   # the nw-owned absent fetch
     eng.nb.ipam.ip_addresses.get.return_value = _Obj(id=222, custom_fields={})
 

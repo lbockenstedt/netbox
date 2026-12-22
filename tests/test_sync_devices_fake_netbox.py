@@ -378,6 +378,23 @@ def test_replace_delete_removes_vanished_owned_device_and_its_ip():
     assert 100 in f.db["devices"]
 
 
+def test_replace_delete_preserves_device_moved_to_another_tenant():
+    f, feed = _world(n_owned=2)
+    f.db["devices"][103]["custom_fields"].pop("last_seen")
+    eng = make_engine(NetboxEngine, f)
+    original = eng._index_sync_rows
+
+    def move_after_listing(run, rows):
+        original(run, rows)
+        f.db["devices"][103]["tenant_id"] = 2
+
+    eng._index_sync_rows = move_after_listing
+    result = eng.sync_devices(feed[:1], tenant_slug="t1", replace=True,
+                              defaults={"site": "lab"})
+    assert result["deleted"] == 0
+    assert f.db["devices"][103]["tenant_id"] == 2
+
+
 def test_replace_leaves_a_vanished_seen_device_to_the_staleness_sweep():
     f, feed = _world(n_owned=2)
     _, res = _sync(f, feed[:1], replace=True)

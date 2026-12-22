@@ -1888,7 +1888,15 @@ class SyncMixin:
         if row["id"] in run.deleted_ids:
             return False
         obj = self.nb.dcim.devices.get(row["id"])
-        if obj is None or not still_ok(dict(obj)):
+        if obj is None:
+            return False
+        live = dict(obj)
+        tenant = live.get("tenant")
+        tenant_id = getattr(run.tenant, "id", None)
+        if (type(tenant_id) is not int or tenant_id <= 0 or not isinstance(tenant, dict)
+                or type(tenant.get("id")) is not int or tenant["id"] != tenant_id):
+            return False
+        if not still_ok(live):
             return False
         # Delete it; a 404 means someone else already deleted it, anything else is raised.
         try:
@@ -2590,12 +2598,9 @@ class SyncMixin:
                     """NetBox still shows it holding the name, ours and reclaimable."""
                     return (str(live.get("name") or "").lower() == name.lower()
                             and self._is_reclaimable(run, d, live, name))
-                try:
-                    if self._delete_device(run, byname, still_ok):
-                        run.deleted += 1
-                except Exception as e:
-                    run.note_error(f"delete-stale {name}: {e}")
-                    logger.debug("sync_devices: delete stale by-name %s failed: %s", name, e)
+                if not self._delete_device(run, byname, still_ok):
+                    raise ValueError(f"stale device {name} changed; retry sync")
+                run.deleted += 1
             # Someone else's device: keep it and pick a unique variant of the name.
             else:
                 orig = name
