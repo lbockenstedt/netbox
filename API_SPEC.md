@@ -270,6 +270,31 @@ optional **`tenant_group`** slug alongside the existing `tenant` slug.
 server-side. Sending neither is unscoped (all tenants), exactly as before — so
 an older hub that never sends `tenant_group` is unaffected.
 
+- **`NETBOX_SET_DEVICE_TENANT`**
+  - **Purpose**: Compare and set a device's tenant using a fresh detail read
+    and NetBox's conditional `If-Match` PATCH. Requires NetBox 4.6 or newer
+    in the 4.x series and a valid detail ETag; other versions fail closed.
+  - **Payload**: `{"device_id": 7, "expected_tenant_id": 1,
+    "target_tenant_id": 2}`. IDs are positive integers; the required expected
+    tenant may be `null` for an unassigned device.
+  - **Response**: `SUCCESS` includes `changed` and `tenant_id`. `ERROR`
+    includes `code`: `invalid_input`, `read_failed`, `invalid_response`,
+    `unsupported`, `tenant_changed`, `conflict`, `update_failed`, or
+    `outcome_unknown`. Never automatically retry a conflict or unknown outcome.
+    Older spokes return `Unknown command`.
+  - **Safety**: The caller must authorize the move and independently establish
+    device identity, desired ownership, and manual pin status. Unknown or
+    legacy provenance is not proof of an automatic assignment. The command
+    does not check or maintain a manual pin. An ETag protects only the current
+    NetBox object against concurrent conditional updates: it cannot fence
+    delayed legacy/direct writes, deletes or recreates, or changes in LM
+    ownership. Such writes can restore an old tenant or affect a new owner.
+- **`NETBOX_GET_DEVICES`** accepts `include_tenant: true` for a fresh,
+  uncached list with each device's actual `tenant_id` and `tenant_slug` (both
+  `null` for an unassigned device). Missing or malformed tenant metadata
+  produces `ERROR`; a group filter is not evidence of individual ownership.
+  Older spokes do not supply these fields and must be treated as unknown.
+
 - **`NETBOX_COUNT`**
   - **Purpose**: A tenant's device, prefix and IP-address counts for the hub's
     admin overview, from NetBox's own `count` (one `limit=1` read per type)

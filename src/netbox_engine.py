@@ -311,6 +311,13 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         # Parsed JSON body.
         return resp.json()
 
+    def _api_detail_request(self, method: str, path: str, **kwargs):
+        """Send one authenticated detail request without following redirects."""
+        with _background_turn(), _netbox_http_sem:
+            return self.nb.http_session.request(
+                method, self.url.rstrip("/") + path,
+                timeout=_NETBOX_API_TIMEOUT, allow_redirects=False, **kwargs)
+
     def _api_get_all(self, path: str, params: dict = None,
                      max_pages: int = 200, meta: dict = None) -> list:
         """Paginated GET that follows NetBox ``next`` links until exhausted.

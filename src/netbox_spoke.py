@@ -662,6 +662,7 @@ class NetboxSpoke(BaseSpoke):
     _PICKLIST_MUTATIONS = frozenset({
         "NETBOX_ADD_RACK", "NETBOX_UPDATE_RACK", "NETBOX_DELETE_RACK",
         "NETBOX_ADD_DEVICE", "NETBOX_CLAIM_DEVICE", "NETBOX_DELETE_DEVICE",
+        "NETBOX_SET_DEVICE_TENANT",
         "NETBOX_UPDATE_DEVICE", "NETBOX_ALLOCATE_PREFIX", "NETBOX_CLAIM_PREFIX",
         "NETBOX_UPDATE_PREFIX", "NETBOX_DELETE_PREFIX", "NETBOX_ALLOCATE_IP",
         "NETBOX_RELEASE_IP", "NETBOX_UPDATE_IP", "NETBOX_UPDATE_IP_ADDR",
@@ -948,6 +949,8 @@ class NetboxSpoke(BaseSpoke):
     async def handle_command(self, command_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Run a command, joining an identical one already running (see above)."""
         normalized = str(command_type or "").upper()
+        if normalized == "NETBOX_GET_DEVICES" and data.get("include_tenant") is True:
+            return await self._handle_command(command_type, data)
         cache = self.__dict__.setdefault("_shared", {})
 
         def forget_finished():
@@ -1160,12 +1163,31 @@ class NetboxSpoke(BaseSpoke):
 
         # List devices.
         if normalized == "NETBOX_GET_DEVICES":
+            include_tenant = data.get("include_tenant", False)
+            if not isinstance(include_tenant, bool):
+                return {"status": "ERROR", "message": "include_tenant must be a boolean"}
+            if include_tenant:
+                return await self._run_sync(
+                    self.engine.get_devices, site=data.get("site"), rack=data.get("rack"),
+                    tenant=data.get("tenant"), tenant_group=data.get("tenant_group"),
+                    include_tenant=True)
             return await self._run_list(
                 f"GET_DEVICES|{data.get('site')}|{data.get('rack')}|{data.get('tenant')}"
                 f"|{data.get('tenant_group')}",
                 self.engine.get_devices, site=data.get("site"),
                 rack=data.get("rack"), tenant=data.get("tenant"),
                 tenant_group=data.get("tenant_group"))
+
+        if normalized == "NETBOX_SET_DEVICE_TENANT":
+            if "expected_tenant_id" not in data:
+                return {"status": "ERROR", "code": "invalid_input",
+                        "message": "expected_tenant_id is required"}
+            try:
+                return await self._run_sync(
+                    self.engine.set_device_tenant, data.get("device_id"),
+                    data["expected_tenant_id"], data.get("target_tenant_id"))
+            finally:
+                self._list_invalidate()
 
         # List cables.
         if normalized == "NETBOX_GET_CABLES":
