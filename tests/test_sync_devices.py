@@ -288,8 +288,8 @@ def test_sync_devices_updates_existing_by_ip_no_duplicate():
     dev.save.assert_called()
 
 
-def test_sync_devices_replace_deletes_owned_absent_tenant_scoped():
-    # Two owned devices; incoming only has one → the other is deleted.
+def test_sync_devices_replace_keeps_device_when_the_live_read_fails():
+    # Two owned devices; incoming has one, and the other can't be read fresh.
     rows = [
         {"id": 11, "primary_ip4": {"id": 111, "address": "10.0.0.5/24"},
          "custom_fields": {"discovered_from": "opnsense"}},
@@ -312,6 +312,68 @@ def test_sync_devices_replace_deletes_owned_absent_tenant_scoped():
     assert res["ownership_pending"] == [22]
     assert res["deleted"] == 0
     dev22.delete.assert_not_called()
+
+
+def _vanished(outcome):
+    """Replace-sync where owned device 22 vanished and its delete ends in ``outcome``."""
+    rows = [{"id": i, "primary_ip4": {"id": i * 10, "address": f"10.0.0.{n}/24"},
+             "custom_fields": {"discovered_from": "opnsense"}} for i, n in ((11, 5), (22, 6))]
+    eng = _engine_with(existing_rows=rows, tenant_obj=_Obj(id=1))
+    eng.nb.dcim.devices.get.return_value = _Obj(id=11, custom_fields={"discovered_from": "opnsense"},
+                                                address="10.0.0.5/24")
+    eng.nb.ipam.ip_addresses.get.return_value = _Obj(id=110)
+    eng._clean_up_device = MagicMock(return_value=outcome)
+    return eng, rows[1], eng.sync_devices(
+        devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff", "hostname": "ws-05"}],
+        tenant_slug="lrb", replace=True, defaults={})
+
+
+def test_replace_deletes_vanished_device_through_the_conditional_write():
+    eng, row, res = _vanished("done")
+    assert res["status"] == "SUCCESS" and res["deleted"] == 1, res
+    eng._clean_up_device.assert_called_once()
+    dev_id, tenant, still_ok = eng._clean_up_device.call_args.args
+    assert (dev_id, tenant) == (22, 1)
+    assert still_ok(row)
+    # Re-addressed, left to the staleness sweep, or another source's: keep it.
+    assert not still_ok(dict(row, primary_ip4={"address": "10.0.0.7/24"}))
+    assert not still_ok(dict(row, custom_fields={"discovered_from": "opnsense", "last_seen": "x"}))
+    assert not still_ok(dict(row, custom_fields={"discovered_from": "Console"}))
+
+
+def test_replace_reports_a_vanished_device_it_could_not_delete():
+    for outcome in ("conflict", "ownership_unknown", "outcome_unknown"):
+        _, _, res = _vanished(outcome)
+        assert (res["status"], res["deleted"], res["errors"]) == ("PARTIAL", 0, 1), res
+        assert res["ownership_pending"] == [22]
+    _, _, res = _vanished("not_eligible")
+    assert res["status"] == "SUCCESS" and res["deleted"] == 0, res
+
+
+def test_pending_ownership_prevents_replace_delete():
+    eng = _engine_with(existing_rows=[], tenant_obj=_Obj(id=1))
+    eng._delete_vanished_owned_devices = MagicMock()
+    eng._sync_one_device = lambda run, d: run.ownership_pending.add(5)
+    eng.sync_devices(devices=[{"ip": "10.0.0.5"}], tenant_slug="lrb", replace=True)
+    eng._delete_vanished_owned_devices.assert_not_called()
+
+
+def test_name_reclaim_creates_only_after_the_stale_device_is_deleted():
+    for outcome, created in (("done", True), ("gone", True), ("conflict", False), ("not_eligible", False)):
+        row = {"id": 77, "name": "device-aabbccddeeff",
+               "primary_ip4": {"id": 901, "address": "10.0.0.9/24"},
+               "custom_fields": {"discovered_from": "opnsense"}}
+        eng = _engine_with(existing_rows=[row], tenant_obj=_Obj(id=1))
+        eng.nb.dcim.devices.create.return_value = _Obj(id=42)
+        eng.nb.ipam.ip_addresses.create.return_value = _Obj(id=555)
+        eng._clean_up_device = MagicMock(return_value=outcome)
+        res = eng.sync_devices(devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff"}],
+                               tenant_slug="lrb")
+        assert eng.nb.dcim.devices.create.called == created, (outcome, res)
+        assert res["ownership_pending"] == ([] if created else [77])
+        assert res["errors"] == (0 if created else 1)
+        still_ok = eng._clean_up_device.call_args.args[2]
+        assert still_ok(row) and not still_ok(dict(row, name="renamed"))
 
 
 def test_replace_does_not_delete_when_input_or_upsert_is_incomplete():

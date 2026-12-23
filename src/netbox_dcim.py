@@ -24,6 +24,14 @@ _MAC_QUERY_RE = re.compile(r"^[0-9a-f:.\-]+$")
 _NON_HEX_RE = re.compile(r"[^0-9a-f]")
 
 
+def _auto_owned(device: Dict) -> bool:
+    """True when the marker says LM assigned the device's current tenant
+    itself: the tenant's id, or 0 for no tenant. Anything else (a manual move,
+    an older record) is not LM's to move or delete automatically."""
+    marker = (device.get("custom_fields") or {}).get("lm_auto_tenant_id")
+    return type(marker) is int and marker == ((device.get("tenant") or {}).get("id") or 0)
+
+
 def _status_of(obj: Dict, key: str = "value") -> str:
     """Extract status string value or label from a dictionary object."""
     # Status may be a dict (value/label) or a bare string.
@@ -283,25 +291,34 @@ class DcimMixin:
             # API failure.
             return {"status": "ERROR", "message": str(e)}
 
-    def set_device_tenant(self, device_id: Any, expected_tenant_id: Any,
-                          target_tenant_id: Any, mode: Any = None) -> Dict[str, Any]:
-        """Compare and set a device tenant using NetBox's conditional detail PATCH."""
-        def error(code, message):
-            return {"status": "ERROR", "code": code, "message": message}
+    def _forget_device_lists(self) -> None:
+        """Drop the cached device lists after a write whose outcome they may miss."""
+        cache = self._device_cache()
+        with cache.build_lock:
+            cache.clear()
+        lock = self.__dict__.setdefault("_search_inv_lock", threading.Lock())
+        with lock:
+            self._search_inv_cache = {}
 
-        if (type(device_id) is not int or device_id <= 0
-                or (expected_tenant_id is not None
-                    and (type(expected_tenant_id) is not int or expected_tenant_id <= 0))
-                or type(target_tenant_id) is not int or target_tenant_id <= 0
-                or mode not in ("automatic", "manual")):
-            return error("invalid_input", "valid device and tenant IDs and an explicit mode are required")
-        path = f"/api/dcim/devices/{device_id}/"
+    def _read_conditional_device(self, device_id: int) -> tuple:
+        """Read a device fresh for a conditional write: ``(error, device, etag)``.
+
+        ``error`` is an ERROR result (``device`` and ``etag`` are then None)
+        unless NetBox supports conditional writes and returned a usable ETag,
+        a valid tenant and the ownership marker field. NetBox skips the
+        ``If-Match`` check when it has no ETag, so a missing one must stop us."""
+        def error(code, message):
+            return {"status": "ERROR", "code": code, "message": message}, None, None
+
         try:
-            response = self._api_detail_request("GET", path)
+            response = self._api_detail_request("GET", f"/api/dcim/devices/{device_id}/")
         except requests.RequestException:
             return error("read_failed", "NetBox device read failed")
+        if response.status_code == 404:
+            return error("gone", "NetBox device read returned HTTP 404")
         if response.status_code != 200:
             return error("read_failed", f"NetBox device read returned HTTP {response.status_code}")
+        # Conditional PATCH and DELETE both arrived in NetBox 4.6.
         version = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", response.headers.get("API-Version", ""))
         etag = response.headers.get("ETag", "")
         if (not version or int(version.group(1)) != 4 or int(version.group(2)) < 6
@@ -315,20 +332,94 @@ class DcimMixin:
                 or device["id"] != device_id or "tenant" not in device):
             return error("invalid_response", "NetBox returned invalid device data")
         owner = device["tenant"]
-        if owner is None:
-            current = None
-        elif isinstance(owner, dict) and type(owner.get("id")) is int and owner["id"] > 0:
-            current = owner["id"]
-        else:
+        if owner is not None and not (isinstance(owner, dict) and type(owner.get("id")) is int
+                                      and owner["id"] > 0):
             return error("invalid_response", "NetBox returned invalid tenant data")
-        if current != expected_tenant_id:
-            return error("tenant_changed", "device tenant differs from the expected tenant")
         fields = device.get("custom_fields")
         if not isinstance(fields, dict) or "lm_auto_tenant_id" not in fields:
             return error("unsupported", "device ownership provenance field is unavailable")
+        return None, device, etag
+
+    def _clean_up_device(self, device_id: int, expected_tenant_id: Optional[int],
+                         still_ok, patch: Optional[dict] = None) -> str:
+        """Delete (or, with ``patch``, update) a device during automatic
+        cleanup, only while LM owns it and nothing about it has changed.
+
+        The device is read fresh and must still belong to
+        ``expected_tenant_id``, carry a matching automatic-ownership marker and
+        satisfy ``still_ok(live_row)``. NetBox then applies the write only if
+        the device is unchanged since that read (``If-Match``; it answers 412
+        otherwise), so another writer in between always wins.
+
+        A delete also removes the device's IPs, and an IP change does not alter
+        the device's ETag, so a device holding another tenant's IP is refused.
+
+        Returns ``done``, ``gone``, ``not_eligible`` (nothing to do any more),
+        or a reason to leave it pending: ``ownership_unknown``,
+        ``tenant_changed``, ``unsupported``, ``conflict``, ``read_failed``,
+        ``invalid_response``, ``update_failed``, ``outcome_unknown``. Never
+        retries; the next cleanup run starts from a fresh read."""
+        failure, device, etag = self._read_conditional_device(device_id)
+        if failure:
+            return failure["code"]
+        current = device["tenant"]["id"] if device["tenant"] else None
+        if current != expected_tenant_id:
+            return "tenant_changed"
+        if not _auto_owned(device):
+            return "ownership_unknown"
+        if not still_ok(device):
+            return "not_eligible"
+        if patch is None:
+            try:
+                ips = self._api_get_all("/api/ipam/ip-addresses/", {"device_id": device_id})
+                if any(ip["tenant"] and ip["tenant"]["id"] != current for ip in ips):
+                    return "ownership_unknown"
+            except Exception as e:
+                logger.debug("cleanup: device %s IP check failed: %s", device_id, e)
+                return "read_failed"
+        body = {} if patch is None else {"json": patch}
+        try:
+            response = self._api_detail_request(
+                "DELETE" if patch is None else "PATCH", f"/api/dcim/devices/{device_id}/",
+                headers={"If-Match": etag}, **body)
+            code = response.status_code
+        except requests.RequestException:
+            code = None
+        if code == (204 if patch is None else 200):
+            return "done"
+        if code == 404:
+            return "gone"
+        if code in (409, 412):
+            return "conflict"
+        if code is not None and 400 <= code < 500 and code not in (408, 429):
+            return "update_failed"
+        # NetBox may have applied it; the write hook keeps the lists right otherwise.
+        self._forget_device_lists()
+        return "outcome_unknown"
+
+    def set_device_tenant(self, device_id: Any, expected_tenant_id: Any,
+                          target_tenant_id: Any, mode: Any = None) -> Dict[str, Any]:
+        """Compare and set a device tenant using NetBox's conditional detail PATCH."""
+        def error(code, message):
+            return {"status": "ERROR", "code": code, "message": message}
+
+        if (type(device_id) is not int or device_id <= 0
+                or (expected_tenant_id is not None
+                    and (type(expected_tenant_id) is not int or expected_tenant_id <= 0))
+                or type(target_tenant_id) is not int or target_tenant_id <= 0
+                or mode not in ("automatic", "manual")):
+            return error("invalid_input", "valid device and tenant IDs and an explicit mode are required")
+        path = f"/api/dcim/devices/{device_id}/"
+        failure, device, etag = self._read_conditional_device(device_id)
+        if failure:
+            # Callers of this command know a missing device as a failed read.
+            return {**failure, "code": "read_failed"} if failure["code"] == "gone" else failure
+        current = device["tenant"]["id"] if device["tenant"] else None
+        if current != expected_tenant_id:
+            return error("tenant_changed", "device tenant differs from the expected tenant")
+        fields = device["custom_fields"]
         marker = fields["lm_auto_tenant_id"]
-        expected_marker = current if current is not None else 0
-        if mode == "automatic" and (type(marker) is not int or marker != expected_marker):
+        if mode == "automatic" and not _auto_owned(device):
             return error("ownership_unknown", "device automatic ownership is unknown or pinned")
         target_marker = target_tenant_id if mode == "automatic" else None
         if current == target_tenant_id and marker == target_marker and (
@@ -345,12 +436,7 @@ class DcimMixin:
             except requests.RequestException:
                 return error("outcome_unknown", "NetBox update outcome is unknown")
         finally:
-            cache = self._device_cache()
-            with cache.build_lock:
-                cache.clear()
-            lock = self.__dict__.setdefault("_search_inv_lock", threading.Lock())
-            with lock:
-                self._search_inv_cache = {}
+            self._forget_device_lists()
         if response.status_code in (409, 412):
             return error("conflict", "NetBox device changed during the update")
         if (response.status_code in (408, 429) or response.status_code >= 500

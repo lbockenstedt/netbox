@@ -313,12 +313,24 @@ an older hub that never sends `tenant_group` is unaffected.
   returns `ownership_created: false` without stamping it. An uncertain create
   returns `outcome_unknown`: keep pending and do not retry blindly. Older
   spokes return `Unknown command`.
+- **Automatic device cleanup** (replace-delete and name reclamation in
+  `NETBOX_SYNC_DEVICES`; decommission, revive and delete in
+  `NETBOX_STALENESS_SWEEP`) changes a device only when `lm_auto_tenant_id`
+  matches its current tenant and the device is unchanged since a fresh read
+  (`If-Match`). NetBox 4.6 and newer enforce `If-Match` on DELETE as well as
+  PATCH, though its documentation mentions only PATCH and PUT; older versions
+  are left alone. Everything else is listed in `ownership_pending`, and nothing
+  is retried until the next run.
+  - Only `NETBOX_SYNC_NW_DEVICE_OWNED` sets the marker, on devices it creates.
+    Existing devices, and those created by `NETBOX_SYNC_DEVICES`, stay pending.
+  - Deleting a device deletes its IPs. A device holding another tenant's IP
+    stays pending, but an IP added between that check and the delete is not
+    detected, because it does not change the device's ETag.
 - **`NETBOX_SYNC_DEVICES`** returns `PARTIAL` with integer `errors` and
   `ownership_pending: [device IDs]` for ownership or deletion decisions.
-  Invalid input and counted failures also return `PARTIAL`. Device replace-delete,
-  name reclamation, dedupe, stub merging and device staleness actions are report-only:
-  NetBox documents `If-Match` for PATCH/PUT, not DELETE. VM and IP staleness
-  behavior is unchanged. Legacy best-effort write failures may be logged without
+  Invalid input and counted failures also return `PARTIAL`. Device
+  dedupe and stub merging are report-only. VM and IP staleness behavior is
+  unchanged. Legacy best-effort write failures may be logged without
   being counted. Cached scanner-device recreation also remains pending until
   current ownership is established. Older and out-of-band writers remain unfenced.
 

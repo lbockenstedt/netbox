@@ -1473,8 +1473,8 @@ class SyncMixin:
         ``custom_fields.discovered_from = <source>`` (best-effort; mirrors
         ``proxmox_unique_id`` on VMs). When ``replace`` AND a tenant slug are
         provided, tagged devices of that tenant whose primary IP is absent from
-        the incoming set are reported pending rather than deleted: NetBox does
-        not document conditional DELETE. Pre-existing devices matched by IP are
+        the incoming set are deleted if LM's ownership marker allows it, else
+        reported pending (``_clean_up_device``). Pre-existing devices matched by IP are
         refreshed (MAC/dns_name on the IP) but NOT tagged and NOT deleted — we
         don't own them. Replace-delete is skipped when unscoped (global) so a
         global sync can't delete another tenant's records. If the
@@ -1562,7 +1562,8 @@ class SyncMixin:
                     self._note_upsert_failure(run, key, e)
             self._flush_cf_stamps(run)
             # A partial feed or failed upsert is not evidence that a device vanished.
-            if replace and tenant_slug and incoming and not run.errors and not run.skipped:
+            if (replace and tenant_slug and incoming and not run.errors and not run.skipped
+                    and not run.ownership_pending):
                 self._delete_vanished_owned_devices(run, incoming)
 
             # Build the summary result for the whole batch.
@@ -1848,13 +1849,39 @@ class SyncMixin:
     # ── step 3: replace-delete ───────────────────────────────────────────────
 
     def _delete_vanished_owned_devices(self, run: "_DeviceSyncRun", incoming: dict) -> None:
-        """Report vanished candidates without an unsafe unconditional DELETE."""
+        """``replace=True`` (tenant-scoped only — the caller checks): delete
+        devices THIS source created (``owned_ips``) whose primary IP is absent
+        from the incoming set. A device carrying ``last_seen`` is left to the
+        staleness sweep: one feed cycle missing it is not proof it is gone."""
         for ip_str in list(run.owned_ips - set(incoming.keys())):
             row = run.by_ip.get(ip_str)
             if not row or row.get("id") in run.refreshed_ids or (row.get("custom_fields") or {}).get("last_seen"):
                 continue
-            run.ownership_pending.add(row["id"])
-            run.note_error(f"delete device {row['id']}: conditional deletion unavailable")
+
+            def still_ok(live, ip_str=ip_str):
+                """NetBox still shows it ours, unswept and on that IP."""
+                cf = live.get("custom_fields") or {}
+                return run.owns(cf) and not cf.get("last_seen") and _primary_addr(live) == ip_str
+            why = self._delete_owned_device(run, row, still_ok)
+            if why and why != "not_eligible":
+                run.ownership_pending.add(row["id"])
+                run.note_error(f"delete device {row['id']}: {why}")
+
+    def _delete_owned_device(self, run: "_DeviceSyncRun", row: dict, still_ok) -> str:
+        """Conditionally delete a device of this sync's tenant. Returns "" when
+        it is gone, else why it stays (see ``_clean_up_device``)."""
+        dev_id = row["id"]
+        outcome = self._clean_up_device(dev_id, getattr(run.tenant, "id", None), still_ok)
+        if outcome in ("done", "gone"):
+            run.deleted += outcome == "done"
+            run.deleted_ids.add(dev_id)
+            run.device_objs.pop(dev_id, None)
+            # NetBox deleted its IPs with it.
+            pip = row.get("primary_ip4")
+            if isinstance(pip, dict):
+                run.forget_ip(pip.get("id"))
+            return ""
+        return outcome
 
     # ── step 4: what a CREATE needs ──────────────────────────────────────────
 
@@ -2491,8 +2518,8 @@ class SyncMixin:
         discovery records share a hostname (ks205, sonoszp, iphone…) across
         distinct MACs, and the pre-batch snapshot can't see those.
 
-        For (1): a reclaimable holder leaves the record pending because deleting
-        it cannot be conditional; otherwise the new name is uniquified and the
+        For (1): a reclaimable holder is deleted, or leaves the record pending
+        when it cannot be (``_clean_up_device``); otherwise the new name is uniquified and the
         holder left alone. A device refreshed this batch
         (``refreshed_ids``) is never reclaimed — that is a different IP's
         real device, not a stale orphan."""
@@ -2502,8 +2529,15 @@ class SyncMixin:
             # Our own stale copy of this machine: delete it and take the name back.
             if (self._is_reclaimable(run, d, byname, name)
                     and name.lower() not in run.used_names):
-                run.ownership_pending.add(byname["id"])
-                raise RuntimeError(f"reclaim device {byname['id']}: conditional deletion unavailable")
+                def still_ok(live):
+                    """NetBox still shows it holding the name, ours and reclaimable."""
+                    return (str(live.get("name") or "").lower() == name.lower()
+                            and self._is_reclaimable(run, d, live, name))
+                # Without the name back, creating a variant would make a duplicate.
+                why = self._delete_owned_device(run, byname, still_ok)
+                if why:
+                    run.ownership_pending.add(byname["id"])
+                    raise RuntimeError(f"reclaim device {byname['id']}: {why}")
             # Someone else's device: keep it and pick a unique variant of the name.
             else:
                 orig = name
@@ -3216,8 +3250,9 @@ class SyncMixin:
 
     def _merge_device_into(self, devobj: Any, stub_id: int, stub_name: Any,
                            why: str) -> bool:
-        """Leave the stub untouched without a conditional device delete."""
-        raise RuntimeError(f"stub {stub_id}: conditional deletion unavailable")
+        """Leave the stub untouched and pending. Stubs come from feeders that
+        do not record automatic ownership, so none can be shown to be LM's."""
+        raise RuntimeError(f"stub {stub_id}: automatic ownership is not recorded")
 
     def list_stub_devices(self) -> Dict[str, Any]:
         """Devices another feeder made that no poll has identified: no serial, a

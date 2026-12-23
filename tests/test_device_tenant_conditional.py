@@ -260,3 +260,88 @@ def test_detail_requests_do_not_follow_redirects():
     assert args == ("PATCH", "https://netbox.example/api/dcim/devices/7/")
     assert kwargs["allow_redirects"] is False
     assert kwargs["timeout"] > 0
+
+
+# ── automatic cleanup (_clean_up_device) ──────────────────────────────────────
+
+def cleanup_engine(responses, ips=()):
+    """An engine whose device holds ``ips`` (an exception fails that read)."""
+    eng = engine(responses)
+    eng._api_get_all = Mock(side_effect=ips) if isinstance(ips, Exception) else Mock(return_value=list(ips))
+    return eng
+
+
+def clean_up(eng, expected=1, still_ok=lambda live: True, patch=None):
+    """Run one cleanup of device 7."""
+    return eng._clean_up_device(7, expected, still_ok, patch)
+
+
+@pytest.mark.parametrize("owner", [1, None])
+def test_cleanup_delete_is_conditional_on_the_fresh_etag(owner):
+    eng = cleanup_engine([Response(body=device(owner), etag='W/"fresh"'), Response(status=204)],
+                         ips=[{"tenant": None}] + ([{"tenant": {"id": owner}}] if owner else []))
+    assert clean_up(eng, owner) == "done"
+    assert eng.calls[1] == ("DELETE", "/api/dcim/devices/7/", {"headers": {"If-Match": 'W/"fresh"'}})
+
+
+def test_cleanup_patch_sends_only_the_given_fields():
+    eng = cleanup_engine([Response(body=device(1)), Response(body=device(1))])
+    assert clean_up(eng, patch={"status": "offline"}) == "done"
+    assert eng.calls[1] == ("PATCH", "/api/dcim/devices/7/",
+                            {"headers": {"If-Match": 'W/"one"'}, "json": {"status": "offline"}})
+    eng._api_get_all.assert_not_called()
+
+
+@pytest.mark.parametrize("reply,outcome", [
+    (Response(body=device(1), version="4.5"), "unsupported"),
+    (Response(body=device(1), etag=""), "unsupported"),
+    (Response(body={"id": 7, "tenant": None, "custom_fields": {}}), "unsupported"),
+    (Response(body=device(2)), "tenant_changed"),
+    (Response(body=device(None)), "tenant_changed"),
+    (Response(body=device(1, marker=None)), "ownership_unknown"),
+    (Response(body=device(1, marker=2)), "ownership_unknown"),
+    (Response(body=device(1, marker=True)), "ownership_unknown"),
+    (Response(status=404), "gone"),
+    (Response(status=503), "read_failed"),
+    (requests.Timeout(), "read_failed"),
+])
+def test_cleanup_never_writes_without_proven_ownership(reply, outcome):
+    eng = cleanup_engine([reply])
+    assert clean_up(eng) == outcome
+    assert len(eng.calls) == 1
+
+
+def test_cleanup_skips_a_device_that_no_longer_qualifies():
+    eng = cleanup_engine([Response(body=device(1))])
+    assert clean_up(eng, still_ok=lambda live: False) == "not_eligible"
+    assert len(eng.calls) == 1
+
+
+@pytest.mark.parametrize("owner,ips,outcome", [
+    (1, [{"tenant": {"id": 2}}], "ownership_unknown"),
+    (None, [{"tenant": {"id": 2}}], "ownership_unknown"),
+    (1, RuntimeError("503"), "read_failed"),
+])
+def test_cleanup_never_deletes_another_tenants_ip(owner, ips, outcome):
+    eng = cleanup_engine([Response(body=device(owner))], ips)
+    assert clean_up(eng, owner) == outcome
+    assert len(eng.calls) == 1
+
+
+@pytest.mark.parametrize("patch", [None, {"status": "offline"}])
+@pytest.mark.parametrize("reply,outcome", [
+    (Response(status=412), "conflict"),
+    (Response(status=409), "conflict"),
+    (Response(status=404), "gone"),
+    (Response(status=403), "update_failed"),
+    (Response(status=408), "outcome_unknown"),
+    (Response(status=429), "outcome_unknown"),
+    (Response(status=502), "outcome_unknown"),
+    (Response(status=302), "outcome_unknown"),
+    (requests.Timeout(), "outcome_unknown"),
+])
+def test_cleanup_reports_a_refused_or_uncertain_write_once(reply, outcome, patch):
+    eng = cleanup_engine([Response(body=device(1)), reply])
+    assert clean_up(eng, patch=patch) == outcome
+    assert len(eng.calls) == 2  # never retried
+    assert eng.cache.clear.called == (outcome == "outcome_unknown")

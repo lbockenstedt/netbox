@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import pytest  # noqa: E402
 from netbox_engine import NetboxEngine  # noqa: E402
 
 
@@ -126,15 +127,52 @@ def test_staleness_sweep_deletes_device_offline_past_delete_days():
     dev.delete.assert_not_called()
 
 
-def test_staleness_sweep_leaves_even_auto_owned_device_pending():
-    row = _row(21, last_seen=_iso(40), status="offline", decomm=_iso(40))
+def _sweep_one(outcome, last_seen, status="active", decomm=""):
+    """Sweep one device whose conditional write ends in ``outcome``."""
+    row = _row(21, last_seen=last_seen, status=status, decomm=decomm)
     row["tenant"]["id"] = 1
-    row["custom_fields"]["lm_auto_tenant_id"] = 1
     eng = _engine(device_rows=[row])
-    res = eng.staleness_sweep(stale_days=7, delete_days=30)
-    assert res["status"] == "PARTIAL"
-    assert res["ownership_pending"] == [21]
-    eng.nb.dcim.devices.get.assert_not_called()
+    eng._journal = MagicMock()
+    eng._clean_up_device = MagicMock(
+        side_effect=outcome if isinstance(outcome, Exception) else None, return_value=outcome)
+    return eng, row, eng.staleness_sweep(stale_days=7, delete_days=30)
+
+
+@pytest.mark.parametrize("counter,last_seen,status,decomm,new_status", [
+    ("decommissioned", _iso(10), "active", "", "offline"),
+    ("revived", _iso(1), "offline", _iso(40), "active"),
+    ("deleted", _iso(45), "offline", _iso(40), None),
+])
+def test_staleness_sweep_applies_each_action_to_an_owned_device(
+        counter, last_seen, status, decomm, new_status):
+    eng, row, res = _sweep_one("done", last_seen, status, decomm)
+    assert res["status"] == "SUCCESS" and res["ownership_pending"] == [] and res["errors"] == 0, res
+    for name in ("decommissioned", "revived", "deleted"):
+        assert res[name] == (name == counter)
+    dev_id, tenant, still_ok, sent = eng._clean_up_device.call_args.args
+    assert (dev_id, tenant) == (21, 1)
+    if new_status is None:
+        assert sent is None
+    else:
+        assert sent["status"] == new_status
+        assert bool(sent["custom_fields"]["decommissioned_at"]) == (counter == "decommissioned")
+    # The write is dropped when the device was seen, or changed, since the list.
+    assert still_ok(row)
+    assert not still_ok(dict(row, status={"value": "planned"}))
+    assert not still_ok(dict(row, custom_fields=dict(row["custom_fields"], last_seen=_iso(0))))
+
+
+@pytest.mark.parametrize("outcome,pending,errors", [
+    ("ownership_unknown", [21], 0), ("tenant_changed", [21], 0),
+    ("unsupported", [21], 0), ("conflict", [21], 0),
+    ("read_failed", [21], 1), ("update_failed", [21], 1), ("outcome_unknown", [21], 1),
+    (RuntimeError("boom"), [21], 1),
+    ("gone", [], 0), ("not_eligible", [], 0),
+])
+def test_staleness_sweep_reports_what_it_could_not_change(outcome, pending, errors):
+    _, _, res = _sweep_one(outcome, _iso(45), "offline", _iso(40))
+    assert res["ownership_pending"] == pending and res["errors"] == errors, res
+    assert res["deleted"] == 0
 
 
 def test_staleness_sweep_keeps_offline_device_within_delete_window():

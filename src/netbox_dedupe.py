@@ -142,7 +142,7 @@ class DedupeMixin:
 
         Groups devices transitively by shared serial / MAC (union-find) and
         proposes the most-complete survivor. Apply requests are reported
-        pending, because the required device delete cannot be conditional.
+        pending, because a merge cannot be done as one conditional write.
 
         ``tenant_slug`` scopes the scan to one tenant (recommended); empty scans
         all devices. Returns ``{status, scanned, groups, merged, deleted,
@@ -313,5 +313,7 @@ class DedupeMixin:
                     "errors": errors + 1, "applied": bool(apply)}
 
     def _merge_device(self, survivor: dict, dupe: dict) -> bool:
-        """Leave duplicate devices unchanged without a conditional delete."""
-        raise RuntimeError("device merge pending: conditional deletion unavailable")
+        """Leave the duplicate unchanged and pending. A merge changes two devices
+        and every IP between them, which NetBox cannot do as one conditional
+        write, so a person decides."""
+        raise RuntimeError("device merge pending: needs review")

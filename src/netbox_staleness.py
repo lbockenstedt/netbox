@@ -55,7 +55,8 @@ class StalenessMixin:
                         delete_days: int = 30) -> Dict[str, Any]:
         """Cluster-wide age-out of sync-owned NetBox objects.
 
-        Device actions are report-only pending a fenced ownership decision.
+        Devices change only while LM owns them (``_clean_up_device``); the rest
+        are listed in ``ownership_pending``.
         For every VM / unassigned IP that carries a ``last_seen``
         custom field (i.e. a sync touched it — hand-managed objects have none
         and are never swept):
@@ -231,8 +232,49 @@ class StalenessMixin:
                 # Nothing to do for this row.
                 if action is None:
                     continue
-                # Device cleanup remains report-only without a fenced ownership decision.
-                ownership_pending.append(row["id"])
+                owner = row.get("tenant")
+                tslug = _tenant_slug(row)
+
+                def still_ok(live, ls=ls, decomm=decomm, status_val=status_val):
+                    """The live device still shows what this decision was based on."""
+                    lcf = live.get("custom_fields") or {}
+                    return (str(lcf.get("last_seen") or "").strip() == ls
+                            and str(lcf.get("decommissioned_at") or "").strip() == decomm
+                            and str((live.get("status") or {}).get("value") or "") == status_val)
+                # NetBox applies it only while LM owns the device and it is unchanged.
+                patch = {
+                    "delete": None,
+                    "revive": {"status": "active", "custom_fields": {"decommissioned_at": None}},
+                    "decommission": {"status": "offline", "custom_fields": {"decommissioned_at": now_iso}},
+                }[action]
+                try:
+                    outcome = self._clean_up_device(
+                        row["id"], owner["id"] if owner else None, still_ok, patch)
+                except Exception as e:
+                    logger.warning("staleness_sweep: device %s %s failed: %s", row["id"], action, e)
+                    outcome = "failed"
+                if outcome == "done":
+                    # A deleted device's journal goes with it, so the log keeps the record.
+                    logger.info("staleness_sweep: device %s %s (last seen %s)", row["id"], action, ls)
+                    if action == "delete":
+                        deleted += 1
+                        _bucket(tslug)["deleted"] += 1
+                    elif action == "revive":
+                        revived += 1
+                        self._journal("dcim.device", row["id"], "staleness-sweep",
+                                       note=f"revived: seen {ls} after decommission {decomm}")
+                    else:
+                        decommissioned += 1
+                        _bucket(tslug)["decommissioned"] += 1
+                        self._journal("dcim.device", row["id"], "staleness-sweep",
+                                       note=f"decommissioned: not seen since {ls}")
+                elif outcome not in ("gone", "not_eligible"):
+                    ownership_pending.append(row["id"])
+                    # Not ours, or changed meanwhile, is expected; the rest are failures.
+                    if outcome not in ("ownership_unknown", "tenant_changed", "unsupported", "conflict"):
+                        errors += 1
+                        _bucket(tslug)["errors"] += 1
+                        first_err = first_err or f"{action} device {row['id']}: {outcome}"
 
             # ── VMs (cluster-wide; only those we own via proxmox_unique_id) ──
             # (vm_rows fetched up front for the global floor above.)
