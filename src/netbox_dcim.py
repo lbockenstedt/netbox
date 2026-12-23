@@ -373,6 +373,8 @@ class DcimMixin:
             err_str = str(e)
             if "404" in err_str or "not found" in err_str.lower():
                 logger.warning("sync_cable skipped: %s", e)
+            elif "400" in err_str or "Bad Request" in err_str:
+                logger.debug("sync_cable 400 (expected conflict): %s", e)
             else:
                 logger.error("sync_cable failed: %s", e)
             return {"status": "ERROR", "message": err_str}
@@ -522,6 +524,8 @@ class DcimMixin:
             err_str = str(e)
             if "404" in err_str or "not found" in err_str.lower():
                 logger.warning("sync_cable skipped (interface not found): %s", e)
+            elif "400" in err_str or "Bad Request" in err_str:
+                logger.debug("sync_cable 400 (expected conflict): %s", e)
             else:
                 logger.error("sync_cable failed: %s", e)
             return {"status": "ERROR", "message": err_str}
