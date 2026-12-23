@@ -81,6 +81,11 @@ def test_spec_has_dhcp_scope_fields_on_ipam_prefix():
     assert by_name_ct.get(("lease_time", "ipam.prefix")) == "integer"
 
 
+def test_automatic_tenant_marker_is_a_device_integer():
+    assert any(name == "lm_auto_tenant_id" and kind == "integer" and ct == "dcim.device"
+               for name, kind, _, ct in CUSTOM_FIELDS_SPEC)
+
+
 def test_ensure_custom_fields_idempotent_when_all_present_and_attached():
     # Every spec field already exists AND is attached to its content type → the
     # run is a no-op that reports SUCCESS, present=total, created=0, attached=0,

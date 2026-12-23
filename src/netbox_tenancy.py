@@ -13,6 +13,24 @@ logger = logging.getLogger("NetboxEngine")
 class TenancyMixin:
     """Tenancy + DHCP-prefix read methods for NetboxEngine."""
 
+    def resolve_tenant_slug(self, slug: Any) -> Dict[str, Any]:
+        """Resolve an exact tenant slug through a fresh, validated NetBox read."""
+        if not isinstance(slug, str) or not slug or slug.strip() != slug:
+            return {"status": "ERROR", "code": "invalid_input", "message": "tenant slug is required"}
+        try:
+            meta = {}
+            rows = self._api_get_all("/api/tenancy/tenants/", {"slug": slug, "limit": 2},
+                                     max_pages=2, meta=meta)
+        except Exception as e:  # noqa: BLE001 - lookup failure must remain unknown
+            logger.warning("resolve tenant slug failed: %s", e)
+            return {"status": "ERROR", "code": "read_failed", "message": "tenant lookup failed"}
+        if (meta.get("more") or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                or rows[0].get("slug") != slug or type(rows[0].get("id")) is not int
+                or rows[0]["id"] <= 0):
+            return {"status": "ERROR", "code": "tenant_unknown",
+                    "message": "tenant slug did not resolve uniquely"}
+        return {"status": "SUCCESS", "tenant": {"id": rows[0]["id"], "slug": slug}}
+
     # ─── VRF resolution ────────────────────────────────────────────────────────
     #
     # Tenants have overlapping address space, so each tenant is bound to a NetBox
@@ -384,6 +402,14 @@ class TenancyMixin:
                 cnt = 0
                 for rec in recs:
                     try:
+                        if label == "dcim.devices":
+                            result = self.set_device_tenant(rec.id, src.id, tgt.id, "manual")
+                            if result.get("status") != "SUCCESS":
+                                errors[f"{label}#{rec.id}"] = (
+                                    f"{result.get('code', 'error')}: {result.get('message', 'move failed')}")
+                                continue
+                            cnt += 1
+                            continue
                         rec.tenant = tgt.id
                         rec.save()
                         cnt += 1

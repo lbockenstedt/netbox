@@ -14,8 +14,6 @@ from datetime import datetime, timezone
 # Type hints used across the helpers.
 from typing import Any, Dict, Optional, Tuple
 
-# pynetbox provides live NetBox Records that we update and save().
-import pynetbox
 # SimpleNamespace builds lightweight attribute objects from plain dicts.
 from types import SimpleNamespace
 
@@ -34,16 +32,14 @@ logger = logging.getLogger("NetboxEngine")
 # netbox_device_cache): matching reads it instead of paging NetBox.
 # Scanner-owned devices: custom_fields.discovered_from in SCANNER_SOURCES
 # (defined in netbox_device_cache). For these devices the cache is the source of truth: the daily reconcile pushes the
-# cached scanner-owned fields back over edits made in NetBox and recreates
-# ones deleted there while the scanner still sees them. Devices with any other
+# cached scanner-owned fields back over edits made in NetBox; deleted devices
+# remain pending until current ownership is known. Devices with any other
 # tag (or none) are never written by the reconcile; the cache just takes
 # NetBox's copy. Changing discovered_from in NetBox releases a device.
 # Fields the network scanner owns on its devices (see SCANNER_SOURCES).
 SCANNER_FIELDS = ("name", "serial")
 SCANNER_CUSTOM_FIELDS = ("nw_device_id", "mac_address")
-# A scanner device deleted in NetBox is recreated only when its cached
-# last_seen is this recent (the staleness sweep's default stale_days), so a
-# device that left the network and was deleted by hand stays deleted.
+# Only recently seen deleted devices are reported as pending for recreation.
 RECREATE_SEEN_WITHIN_S = 7 * 86400
 # A tenant reconcile that failed on some device runs again after this long.
 RECONCILE_RETRY_S = 3600
@@ -188,6 +184,7 @@ class _DeviceSyncRun:
     skipped: int = 0
     deleted: int = 0
     first_err: Optional[str] = None      # first failure text, shown in the result
+    ownership_pending: set = field(default_factory=set)
     # pre-batch indexes of existing device rows
     by_ip: Dict[str, dict] = field(default_factory=dict)      # primary IPv4 → row (last wins)
     by_name: Dict[str, dict] = field(default_factory=dict)    # name.lower() → row
@@ -519,6 +516,7 @@ class SyncMixin:
     _SINK_MANAGED_DEVICE_CFS = frozenset({
         "discovered_from", "last_seen", "decommissioned_at", "mac_address",
         "switch_name", "switch_ip", "switch_port", "nw_device_id", "nw_managed",
+        "lm_auto_tenant_id",
     })
 
     @staticmethod
@@ -991,9 +989,8 @@ class SyncMixin:
         returns at once when none is due. Steps:
 
         1. read the tenant's devices from NetBox (one filtered listing);
-        2. scanner-owned devices (``SCANNER_SOURCES``) the cache has but NetBox
-           lost are recreated from the cache when NetBox really has no such
-           device id (a device moved to another tenant is just re-filed);
+        2. scanner-owned devices the cache has but NetBox lost remain pending
+           until their current ownership is known;
         3. scanner-owned devices whose ``SCANNER_FIELDS`` /
            ``SCANNER_CUSTOM_FIELDS`` were changed in NetBox are put back;
         4. everything else takes NetBox's copy: other owners' devices deleted
@@ -1001,7 +998,7 @@ class SyncMixin:
            its next sync.
 
         A device NetBox lists as not scanner-owned is never written. Every
-        revert or recreate is logged and appended to ``_reconcile.jsonl``
+        revert is logged and appended to ``_reconcile.jsonl``
         next to the cache as a before/after record."""
         cache = self._device_cache()
         self._all_devices_cached()
@@ -1019,15 +1016,16 @@ class SyncMixin:
         # Steps 1-3 inside a walk, so the spoke's own writes meanwhile are
         # journaled (and not reverted as drift).
         with cache.walking():
-            records, errors, checked = self._reconcile_tenant(cache, tenant)
+            records, errors, checked, ownership_pending = self._reconcile_tenant(cache, tenant)
         # Log and keep the before/after records; schedule the next run
         # (in an hour when something failed, else in a day).
         logged = self._write_reconcile_records(slug, records)
-        cache.mark_reconciled(slug, delay=RECONCILE_RETRY_S if errors else None)
+        cache.mark_reconciled(slug, delay=RECONCILE_RETRY_S if errors or ownership_pending else None)
         logger.info("device reconcile: tenant %s: %d device(s) checked, %d reverted or "
                     "recreated, %d failed", slug or "(none)", checked, len(records), errors)
-        res = {"status": "ERROR" if errors or not logged else "SUCCESS", "tenant": slug,
-               "checked": checked, "changed": len(records), "errors": errors}
+        res = {"status": "ERROR" if errors or not logged else "PARTIAL" if ownership_pending else "SUCCESS",
+               "tenant": slug, "checked": checked, "changed": len(records), "errors": errors,
+               "ownership_pending": ownership_pending}
         if not logged:
             res["message"] = "the before/after records could not be written"
         return res
@@ -1035,7 +1033,7 @@ class SyncMixin:
     def _reconcile_tenant(self, cache, tenant: dict) -> tuple:
         """Steps 1-3 of ``reconcile_device_cache`` for one tenant, run inside
         ``cache.walking()`` so the spoke's own writes meanwhile are journaled.
-        Returns (records, errors, devices checked)."""
+        Returns (records, errors, devices checked, pending device IDs)."""
         slug = tenant["slug"]
         # Step 1: the cached copy and NetBox's. A failed listing is retried
         # in an hour.
@@ -1049,6 +1047,7 @@ class SyncMixin:
         cache.replace_tenant(slug, live)
         live_by_id = {r["id"]: r for r in live}
         records: list = []
+        ownership_pending = []
         errors = 0
         # Steps 2 and 3: scanner-owned devices only. A device the spoke
         # wrote since the snapshot is skipped (checked right before each
@@ -1061,9 +1060,8 @@ class SyncMixin:
                     # The GET re-files a device that only changed tenant.
                     if self.nb.dcim.devices.get(dev_id) is None:
                         if self._seen_recently(row):
-                            rec = self._recreate_cached_device(row)
-                            if rec:
-                                records.append(rec)
+                            ownership_pending.append(dev_id)
+                            cache.upsert([row], force=True)
                         else:
                             # No recent last_seen (LLDP devices carry none):
                             # leave it deleted; its feed recreates it if seen.
@@ -1079,42 +1077,13 @@ class SyncMixin:
                 errors += 1
                 logger.warning("device reconcile: device %s: %s", dev_id, e)
                 cache.upsert([row], force=True)
-        return records, errors, len(cached)
+        return records, errors, len(cached), ownership_pending
 
     def _seen_recently(self, row: dict) -> bool:
         """True when the row's last_seen is within RECREATE_SEEN_WITHIN_S."""
         seen = self._parse_iso_cf((row.get("custom_fields") or {}).get("last_seen"))
         return (seen is not None
                 and (datetime.now(timezone.utc) - seen).total_seconds() <= RECREATE_SEEN_WITHIN_S)
-
-    def _recreate_cached_device(self, row: dict) -> Optional[dict]:
-        """Create a scanner-owned device again from its cached row (it was
-        deleted in NetBox). Interfaces and IPs come back on its next poll.
-        None, creating nothing, when NetBox already holds the same box under
-        another id (serial, MAC or name in the tenant): someone re-added it."""
-        def ref(k):
-            """Id of a nested reference (NetBox rows nest them as objects)."""
-            v = row.get(k)
-            return v.get("id") if isinstance(v, dict) else v
-        # Ask NetBox first, as every other create does.
-        cf = row.get("custom_fields") or {}
-        if self._lookup_devices(serials=[row.get("serial")], macs=[cf.get("mac_address")],
-                                names=[row.get("name")], tenant_id=ref("tenant")):
-            logger.info("device reconcile: deleted device %s is in NetBox again under "
-                        "another id; not recreated", row.get("id"))
-            return None
-        status = row.get("status")
-        kw = {"name": row.get("name"), "device_type": ref("device_type"), "role": ref("role"),
-              "site": ref("site"), "tenant": ref("tenant"), "serial": row.get("serial") or "",
-              "status": (status.get("value") if isinstance(status, dict) else status) or "active",
-              # Every cached custom field, last_seen included, so the
-              # staleness sweep still ages the device out.
-              "custom_fields": {k: v for k, v in (row.get("custom_fields") or {}).items()
-                                if v not in (None, "")}}
-        new = self.nb.dcim.devices.create(**{k: v for k, v in kw.items() if v not in (None, "")})
-        logger.info("device reconcile: recreated deleted device %s as %s", row.get("id"), new.id)
-        return {"action": "recreate", "device": row.get("id"), "new_device": new.id,
-                "before": None, "after": kw}
 
     def _revert_scanner_fields(self, cached: dict, live: dict) -> Optional[dict]:
         """PATCH the scanner-owned fields NetBox changed back to the cached
@@ -1504,7 +1473,8 @@ class SyncMixin:
         ``custom_fields.discovered_from = <source>`` (best-effort; mirrors
         ``proxmox_unique_id`` on VMs). When ``replace`` AND a tenant slug are
         provided, tagged devices of that tenant whose primary IP is absent from
-        the incoming set are deleted. Pre-existing devices matched by IP are
+        the incoming set are reported pending rather than deleted: NetBox does
+        not document conditional DELETE. Pre-existing devices matched by IP are
         refreshed (MAC/dns_name on the IP) but NOT tagged and NOT deleted — we
         don't own them. Replace-delete is skipped when unscoped (global) so a
         global sync can't delete another tenant's records. If the
@@ -1543,6 +1513,8 @@ class SyncMixin:
 
             # Clean and key the incoming feed; count rows that could not be used.
             incoming, run.skipped = self._normalize_incoming_devices(devices)
+            if run.skipped:
+                run.note_error(f"{run.skipped} invalid input record(s)")
 
             # One paginated listing of existing devices; failing here aborts the batch.
             try:
@@ -1576,10 +1548,6 @@ class SyncMixin:
             # A targeted lookup's rows carry NetBox edits the cache kept out.
             self._index_found_rows(run, run.looked_up_rows)
 
-            # replace=True and tenant-scoped: remove owned devices missing from the feed.
-            if replace and tenant_slug:
-                self._delete_vanished_owned_devices(run, incoming)
-
             # Batch-read primary IPs we may touch, then resolve the refs a create needs.
             self._prefetch_primary_ips(run, incoming)
             self._resolve_create_defaults(run)
@@ -1593,6 +1561,9 @@ class SyncMixin:
                     # response hook), so the next sync creates it again.
                     self._note_upsert_failure(run, key, e)
             self._flush_cf_stamps(run)
+            # A partial feed or failed upsert is not evidence that a device vanished.
+            if replace and tenant_slug and incoming and not run.errors and not run.skipped:
+                self._delete_vanished_owned_devices(run, incoming)
 
             # Build the summary result for the whole batch.
             return self._sync_devices_result(run, len(incoming))
@@ -1620,6 +1591,7 @@ class SyncMixin:
         # Process every feed row, ignoring anything that is not a dict.
         for dev in (devices or []):
             if not isinstance(dev, dict):
+                skipped += 1
                 continue
             # Work out the key; rows with no identity are skipped and counted.
             key = self._incoming_device_key(dev)
@@ -1873,68 +1845,16 @@ class SyncMixin:
                 run.ip_objs[ip_id] = obj
         return obj
 
-    def _delete_device(self, run: "_DeviceSyncRun", row: dict, still_ok) -> bool:
-        """Delete a listed device; True iff this call deleted it. Raises on a
-        failed delete.
-
-        The cached row can be a day old, so the device is read from NetBox
-        first and deleted only when ``still_ok(live_row)`` holds (someone may
-        have released it, stamped ``last_seen`` or moved its IP since).
-        A device that is already gone (deleted earlier this batch, or by
-        someone else since the listing → 404) is a silent no-op, matching the
-        old ``get() → None → skip``. NetBox cascades the delete to the
-        device's interfaces and their IPs, so its primary IP is forgotten."""
-        # Read it live; an already-deleted, missing or no-longer-ours device is a no-op.
-        if row["id"] in run.deleted_ids:
-            return False
-        obj = self.nb.dcim.devices.get(row["id"])
-        if obj is None or not still_ok(dict(obj)):
-            return False
-        # Delete it; a 404 means someone else already deleted it, anything else is raised.
-        try:
-            obj.delete()
-            deleted_now = True
-        except pynetbox.RequestError as e:
-            if getattr(getattr(e, "req", None), "status_code", None) != 404:
-                raise
-            deleted_now = False  # someone else already deleted it
-        # Mark it deleted and drop its cached Record.
-        run.deleted_ids.add(row["id"])
-        run.device_objs.pop(row["id"], None)
-        # NetBox cascades the delete to its IPs, so forget the cached primary IP too.
-        pip = row.get("primary_ip4")
-        if isinstance(pip, dict):
-            run.forget_ip(pip.get("id"))
-        return deleted_now
-
     # ── step 3: replace-delete ───────────────────────────────────────────────
 
     def _delete_vanished_owned_devices(self, run: "_DeviceSyncRun", incoming: dict) -> None:
-        """``replace=True`` (tenant-scoped only — the caller checks): delete
-        devices THIS source created (``owned_ips``) whose primary IP is absent
-        from the incoming set. Human / other-source devices are never touched.
-        A device carrying ``last_seen`` is left to the staleness sweep
-        (offline after stale_days, deleted delete_days later): one feed cycle
-        missing it is not proof it is gone. A failed delete is counted as an
-        error, not raised."""
-        # Owned IPs not present in the incoming feed are the stale ones.
+        """Report vanished candidates without an unsafe unconditional DELETE."""
         for ip_str in list(run.owned_ips - set(incoming.keys())):
-            # Find the device row for that IP; skip if it is no longer indexed.
             row = run.by_ip.get(ip_str)
-            if not row or (row.get("custom_fields") or {}).get("last_seen"):
+            if not row or row.get("id") in run.refreshed_ids or (row.get("custom_fields") or {}).get("last_seen"):
                 continue
-            # Delete it (if NetBox agrees it is still ours, without last_seen
-            # and on that IP); a failure is recorded as an error.
-            def still_ok(live, ip_str=ip_str):
-                """NetBox still shows it ours, unswept and on that IP."""
-                cf = live.get("custom_fields") or {}
-                return run.owns(cf) and not cf.get("last_seen") and _primary_addr(live) == ip_str
-            try:
-                if self._delete_device(run, row, still_ok):
-                    run.deleted += 1
-            except Exception as e:
-                run.note_error(f"delete {ip_str}: {e}")
-                logger.debug("sync_devices: delete stale %s failed: %s", ip_str, e)
+            run.ownership_pending.add(row["id"])
+            run.note_error(f"delete device {row['id']}: conditional deletion unavailable")
 
     # ── step 4: what a CREATE needs ──────────────────────────────────────────
 
@@ -2131,7 +2051,8 @@ class SyncMixin:
         if rname:
             run.used_names.add(rname)
         # Steps that apply to both modes: tenant adoption, type/role upgrade, site placement.
-        self._adopt_untenanted_device(run, row)
+        if not self._adopt_untenanted_device(run, row):
+            return
         self._identify_matched_device(run, d, row)
         self._site_matched_device(run, d, row)
         # NetBox is the source of truth: only fill empty values.
@@ -2166,22 +2087,17 @@ class SyncMixin:
         t = getattr(ip, "tenant", None) if ip else None
         return ip is not None and (t is None or getattr(t, "id", None) == run.tenant.id)
 
-    def _adopt_untenanted_device(self, run: "_DeviceSyncRun", row: dict) -> None:
-        """Give a matched device with no tenant this sync's tenant. Best-effort."""
-        # Nothing to do when the device already has a tenant or this sync has none.
-        if row.get("tenant") or not run.tenant:
-            return
-        # Set the tenant and save; on failure drop the cached Record and log.
-        try:
-            devobj = self._device_record(run, row["id"])
-            if devobj:
-                devobj.tenant = run.tenant.id
-                devobj.save()
-                # Keep the listing row in step so later steps see the new tenant.
-                row["tenant"] = {"id": run.tenant.id, "slug": run.tenant_slug}
-        except Exception as e:  # noqa: BLE001
-            run.forget_device(row["id"])
-            logger.debug("sync_devices: adopt untenanted device %s: %s", row.get("id"), e)
+    def _adopt_untenanted_device(self, run: "_DeviceSyncRun", row: dict) -> bool:
+        """Do not modify a device outside this tenant's scope."""
+        if not run.tenant:
+            return True
+        owner = row.get("tenant")
+        if (isinstance(owner, dict) and type(owner.get("id")) is int
+                and owner["id"] == getattr(run.tenant, "id", None)):
+            return True
+        run.ownership_pending.add(row["id"])
+        run.note_error(f"device {row['id']}: ownership decision pending")
+        return False
 
     def _site_matched_device(self, run: "_DeviceSyncRun", d: "_IncomingDevice",
                              row: dict) -> None:
@@ -2435,6 +2351,7 @@ class SyncMixin:
             except Exception as e:
                 run.forget_device(item["id"])
                 run.cf_written.pop(item["id"], None)
+                run.note_error(f"device cf stamp {item['id']}: {e}")
                 logger.debug("sync_devices: device cf stamp %s: %s", item["id"], e)
 
     @staticmethod
@@ -2574,10 +2491,9 @@ class SyncMixin:
         discovery records share a hostname (ks205, sonoszp, iphone…) across
         distinct MACs, and the pre-batch snapshot can't see those.
 
-        For (1): when the holder is OUR orphan of the same machine
-        (``_is_reclaimable``) and the name isn't already used this batch, the
-        holder is deleted and the name reclaimed; otherwise the new name is
-        uniquified and the holder left alone. A device refreshed this batch
+        For (1): a reclaimable holder leaves the record pending because deleting
+        it cannot be conditional; otherwise the new name is uniquified and the
+        holder left alone. A device refreshed this batch
         (``refreshed_ids``) is never reclaimed — that is a different IP's
         real device, not a stale orphan."""
         # Is the name held by a pre-existing device that was not refreshed this batch?
@@ -2586,16 +2502,8 @@ class SyncMixin:
             # Our own stale copy of this machine: delete it and take the name back.
             if (self._is_reclaimable(run, d, byname, name)
                     and name.lower() not in run.used_names):
-                def still_ok(live):
-                    """NetBox still shows it holding the name, ours and reclaimable."""
-                    return (str(live.get("name") or "").lower() == name.lower()
-                            and self._is_reclaimable(run, d, live, name))
-                try:
-                    if self._delete_device(run, byname, still_ok):
-                        run.deleted += 1
-                except Exception as e:
-                    run.note_error(f"delete-stale {name}: {e}")
-                    logger.debug("sync_devices: delete stale by-name %s failed: %s", name, e)
+                run.ownership_pending.add(byname["id"])
+                raise RuntimeError(f"reclaim device {byname['id']}: conditional deletion unavailable")
             # Someone else's device: keep it and pick a unique variant of the name.
             else:
                 orig = name
@@ -2674,7 +2582,7 @@ class SyncMixin:
         # Best-effort: a missing custom field in NetBox makes the save fail; that is just logged.
         try:
             # Start from current values and add the ownership tag and a UTC last-seen timestamp.
-            merged = dict(devobj.custom_fields or {})
+            merged = {}
             merged["discovered_from"] = run.source_tag
             merged["last_seen"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             # Add MAC and switch sighting fields when present.
@@ -2689,8 +2597,7 @@ class SyncMixin:
                 if ck in run.cf_whitelist and ck not in self._SINK_MANAGED_DEVICE_CFS:
                     merged[ck] = cv
             # Write all custom fields in one save.
-            devobj.custom_fields = merged
-            devobj.save()
+            self._save_cf_delta(devobj, merged)
         except Exception as e:
             logger.debug("sync_devices: discovered_from tag skipped: %s", e)
 
@@ -2731,7 +2638,9 @@ class SyncMixin:
         else:
             logger.info("sync_devices tenant=%s: %s", run.tenant_slug or "<global>", msg)
         # Return the success envelope.
-        return {"status": "SUCCESS", "pushed": run.pushed, "errors": run.errors,
+        return {"status": "PARTIAL" if run.ownership_pending or run.errors else "SUCCESS",
+                "ownership_pending": sorted(run.ownership_pending),
+                "pushed": run.pushed, "errors": run.errors,
                 "skipped": run.skipped, "deleted": run.deleted,
                 "devices_total": devices_total, "message": msg}
 
@@ -2766,7 +2675,8 @@ class SyncMixin:
     def sync_nw_device(self, device: dict, interfaces: list,
                        tenant_slug: str = "",
                        defaults: Optional[Dict[str, Any]] = None,
-                       source: str = "Network Devices") -> Dict[str, Any]:
+                       source: str = "Network Devices",
+                       auto_tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """Upsert ONE polled network device (switch/gateway) as a NetBox
         ``dcim.device`` with its ``dcim.interfaces`` + per-interface IPs.
 
@@ -2804,6 +2714,10 @@ class SyncMixin:
         # Result counters and the first error text for the summary.
         pushed = 0; errors = 0; skipped = 0; deleted = 0
         first_err: Optional[str] = None
+        ownership_created = False
+        merge_pending = False
+        if auto_tenant_id is not None and (type(auto_tenant_id) is not int or auto_tenant_id < 0):
+            return {"status": "ERROR", "code": "invalid_input", "message": "invalid automatic tenant id"}
         # Default inputs: no defaults dict, and the nw ownership tag.
         defaults = defaults or {}
         source_tag = str(source or "Network Devices").strip() or "Network Devices"
@@ -2844,8 +2758,19 @@ class SyncMixin:
             # Case-insensitive tenant resolve (slug OR name → canonical slug),
             # mirroring sync_vms' lookup so a mixed-case/none tenant still lands.
             tenant = None
-            if tenant_slug:
+            if auto_tenant_id is not None and tenant_slug:
+                resolved = self.resolve_tenant_slug(tenant_slug)
+                if resolved.get("status") != "SUCCESS":
+                    return resolved
+                tenant = SimpleNamespace(**resolved["tenant"])
+            elif tenant_slug:
                 tenant = self._resolve_tenant_ci(tenant_slug)
+            if auto_tenant_id is not None:
+                tenant_id = getattr(tenant, "id", None) if tenant else None
+                if (tenant_slug and tenant is None) or (
+                        auto_tenant_id != (tenant_id if tenant_id is not None else 0)):
+                    return {"status": "ERROR", "code": "invalid_input",
+                            "message": "automatic tenant id does not match resolved tenant"}
             if tenant:
                 self._move_tenant_ips_to_vrf(tenant)
 
@@ -2960,11 +2885,35 @@ class SyncMixin:
                         ck["serial"] = serial
                     if tenant:
                         ck["tenant"] = tenant.id
+                    if auto_tenant_id is not None:
+                        ck["custom_fields"] = {"lm_auto_tenant_id": auto_tenant_id}
                     # Create the device.
-                    devobj = self.nb.dcim.devices.create(**ck)
+                    try:
+                        devobj = self.nb.dcim.devices.create(**ck)
+                    except Exception:
+                        if auto_tenant_id is not None:
+                            return {"status": "ERROR", "code": "outcome_unknown",
+                                    "message": "NetBox create outcome is unknown"}
+                        raise
+                    if auto_tenant_id is not None:
+                        created_fields = getattr(devobj, "custom_fields", None)
+                        created_tenant = getattr(devobj, "tenant", None)
+                        if isinstance(created_tenant, dict):
+                            created_tenant = created_tenant.get("id")
+                        else:
+                            created_tenant = getattr(created_tenant, "id", created_tenant)
+                        marker = created_fields.get("lm_auto_tenant_id") if isinstance(created_fields, dict) else None
+                        if (type(getattr(devobj, "id", None)) is not int
+                                or devobj.id <= 0 or type(marker) is not int
+                                or marker != auto_tenant_id
+                                or created_tenant != (auto_tenant_id or None)
+                                or (created_tenant is not None and type(created_tenant) is not int)):
+                            return {"status": "ERROR", "code": "outcome_unknown",
+                                    "message": "NetBox create response did not confirm ownership"}
+                        ownership_created = True
                     # Tag ownership + link to the fleet id (best-effort cf PATCH).
                     try:
-                        devobj.custom_fields = {
+                        delta = {
                             "discovered_from": source_tag,
                             "nw_device_id": nw_id,
                             "last_seen": datetime.now(timezone.utc).strftime(
@@ -2972,8 +2921,8 @@ class SyncMixin:
                         }
                         # Record the base MAC too when known.
                         if base_mac:
-                            devobj.custom_fields["mac_address"] = base_mac
-                        devobj.save()
+                            delta["mac_address"] = base_mac
+                        self._save_cf_delta(devobj, delta)
                     except Exception as e:
                         logger.warning("sync_nw_device: tag new device %s skipped: %s",
                                        nw_id or name, e)
@@ -2988,6 +2937,16 @@ class SyncMixin:
                             "interfaces_total": len(interfaces or []), "device_id": None}
             # Matched an existing device (its live Record was read above).
             else:
+                if tenant or auto_tenant_id is not None:
+                    actual_tenant = getattr(devobj, "tenant", object())
+                    actual_id = (actual_tenant.get("id") if isinstance(actual_tenant, dict)
+                                 else getattr(actual_tenant, "id", actual_tenant))
+                    wanted_id = getattr(tenant, "id", None) if tenant else None
+                    if actual_id != wanted_id or (actual_id is not None and type(actual_id) is not int):
+                        return {"status": "PARTIAL", "code": "ownership_unknown",
+                                "ownership_pending": [existing["id"]],
+                                "ownership_created": False,
+                                "message": "matched device belongs to another or unknown tenant"}
                 # Refresh ownership + last_seen (best-effort). perf FIX A:
                 # last_seen is quantized — keep a fresh (<1h) stamp so an
                 # unchanged device yields a no-diff save (pynetbox skips the
@@ -3006,7 +2965,8 @@ class SyncMixin:
                         cf["last_seen"] = datetime.now(timezone.utc).strftime(
                             "%Y-%m-%dT%H:%M:%SZ")
                     # Apply the updated custom fields.
-                    devobj.custom_fields = cf
+                    delta = {key: value for key, value in cf.items()
+                             if (devobj.custom_fields or {}).get(key) != value}
                     # Backfill the native serial only when the matched device
                     # has none — hardware truth fills a gap, but never clobber a
                     # serial another feeder already set.
@@ -3022,7 +2982,10 @@ class SyncMixin:
                         self._ensure_device_role(ident_role) if ident_role else None,
                         replaceable)
                     # Save all changes in one PATCH; a failure is only logged.
-                    devobj.save()
+                    if delta:
+                        self._save_cf_delta(devobj, delta)
+                    else:
+                        devobj.save()
                 except Exception as e:
                     logger.debug("sync_nw_device: refresh device cf skipped: %s", e)
                 # Matched a device another feeder auto-named (DEVICE-<mac> from
@@ -3209,6 +3172,10 @@ class SyncMixin:
                 try:
                     self._merge_sibling_stubs(devobj, base_mac, serial, nw_id, idx)
                 except Exception as e:
+                    merge_pending = True
+                    errors += 1
+                    if first_err is None:
+                        first_err = f"sibling merge pending: {e}"
                     logger.warning("sync_nw_device: sibling merge for %s skipped: %s", name, e)
 
             # Stitch this controller to its server's record (hardware-serial match).
@@ -3230,11 +3197,16 @@ class SyncMixin:
             else:
                 logger.info("sync_nw_device: %s", msg)
             # Success envelope, including the device's site for the caller.
-            return {"status": "SUCCESS", "pushed": pushed, "errors": errors,
+            result = {"status": "PARTIAL" if merge_pending else "SUCCESS", "pushed": pushed, "errors": errors,
                     "skipped": skipped, "deleted": deleted,
                     "interfaces_total": len(interfaces or []),
                     "device_id": dev_id, "message": msg,
                     "site": self._device_site_ref(devobj)}
+            if auto_tenant_id is not None:
+                result["ownership_created"] = ownership_created
+                if ownership_created:
+                    result["auto_tenant_id"] = auto_tenant_id
+            return result
         # Unexpected failure: log it and return what was achieved so far.
         except Exception as e:
             logger.error("sync_nw_device failed: %s", e)
@@ -3244,31 +3216,8 @@ class SyncMixin:
 
     def _merge_device_into(self, devobj: Any, stub_id: int, stub_name: Any,
                            why: str) -> bool:
-        """Move the stub's IPs onto ``devobj`` (interface ``lm-merged``), journal
-        the merge, and delete the stub. False when the stub no longer exists."""
-        my_id = getattr(devobj, "id", None)
-        stub = self.nb.dcim.devices.get(stub_id)
-        if stub is None or stub_id == my_id:
-            return False
-        iface = self.nb.dcim.interfaces.get(device_id=my_id, name="lm-merged")
-        ips = list(self.nb.ipam.ip_addresses.filter(device_id=stub_id))
-        if ips and iface is None:
-            iface = self.nb.dcim.interfaces.create(
-                device=my_id, name="lm-merged", type="other", status="active")
-        if getattr(stub, "primary_ip4", None):
-            stub.primary_ip4 = None
-            stub.save()
-        for ipo in ips:
-            ipo.assigned_object_type = "dcim.interface"
-            ipo.assigned_object_id = iface.id
-            ipo.save()
-        self._journal("dcim.device", my_id, "nw-poll",
-                      note=f"merged duplicate device {stub_name} (id {stub_id}, {why}) "
-                           f"into this device; {len(ips)} IP(s) moved")
-        stub.delete()
-        logger.info("netbox: merged duplicate %s (id %s) into %s",
-                    stub_name, stub_id, getattr(devobj, "name", my_id))
-        return True
+        """Leave the stub untouched without a conditional device delete."""
+        raise RuntimeError(f"stub {stub_id}: conditional deletion unavailable")
 
     def list_stub_devices(self) -> Dict[str, Any]:
         """Devices another feeder made that no poll has identified: no serial, a
@@ -3300,8 +3249,12 @@ class SyncMixin:
         if str(getattr(stub_row, "serial", "") or "").strip() not in ("", serial):
             return {"status": "ERROR", "message": "stub carries a different serial"}
         devobj = self.nb.dcim.devices.get(target["id"])
-        ok = self._merge_device_into(devobj, int(stub_id), getattr(stub_row, "name", ""),
-                                     f"live poll serial {serial}")
+        try:
+            ok = self._merge_device_into(devobj, int(stub_id), getattr(stub_row, "name", ""),
+                                         f"live poll serial {serial}")
+        except RuntimeError as e:
+            return {"status": "PARTIAL", "merged": False, "ownership_pending": [int(stub_id)],
+                    "message": str(e)}
         return {"status": "SUCCESS", "merged": ok}
 
     def _merge_sibling_stubs(self, devobj: Any, base_mac: str, serial: str,
@@ -3392,10 +3345,10 @@ class SyncMixin:
         host_serial = str((linked_host or {}).get("serial") or serial or "").strip()
         # The controller side: native serial (fill-gap only) and the pointer.
         cf = dict(devobj.custom_fields or {})
+        delta = {}
         changed = False
         if cf.get("linked_device") != host_name:
-            cf["linked_device"] = host_name
-            devobj.custom_fields = cf
+            delta["linked_device"] = host_name
             changed = True
         if host_serial and not str(getattr(devobj, "serial", "") or "").strip():
             devobj.serial = host_serial
@@ -3403,12 +3356,12 @@ class SyncMixin:
         row = self._host_row_for(linked_host, idx, serial)
         if row is None or row.get("id") == getattr(devobj, "id", None):
             if changed:
-                devobj.save()
+                self._save_cf_delta(devobj, delta) if delta else devobj.save()
             return
         host = self.nb.dcim.devices.get(row["id"])
         if not host:
             if changed:
-                devobj.save()
+                self._save_cf_delta(devobj, delta) if delta else devobj.save()
             return
         # Racked host: put the controller in the same rack (and U when free).
         host_rack = getattr(host, "rack", None)
@@ -3425,7 +3378,8 @@ class SyncMixin:
                 try:
                     for k, v in kw.items():
                         setattr(devobj, k, v)
-                    devobj.save()
+                    self._save_cf_delta(devobj, delta) if delta else devobj.save()
+                    delta.clear()
                     saved = True
                     break
                 except Exception as e:
@@ -3434,20 +3388,20 @@ class SyncMixin:
                         setattr(devobj, k, v)
             changed = changed and not saved
         if changed:
-            devobj.save()
+            self._save_cf_delta(devobj, delta) if delta else devobj.save()
         # The host side: reverse pointer.
         hcf = dict(host.custom_fields or {})
         hchanged = False
+        hdelta = {}
         if hcf.get("linked_device") != devobj.name:
-            hcf["linked_device"] = devobj.name
-            host.custom_fields = hcf
+            hdelta["linked_device"] = devobj.name
             hchanged = True
         # The chassis serial the host's agent reported (fill-gap only).
         if host_serial and not str(getattr(host, "serial", "") or "").strip():
             host.serial = host_serial
             hchanged = True
         if hchanged:
-            host.save()
+            self._save_cf_delta(host, hdelta) if hdelta else host.save()
             self._journal("dcim.device", host.id, "nw-poll",
                           note=f"linked to controller {devobj.name} by serial")
         # The controller reports the server's model: a generic host gets its
@@ -3825,10 +3779,7 @@ class SyncMixin:
                             try:
                                 devobj = self.nb.dcim.devices.get(row["id"])
                                 if devobj:
-                                    merged = dict(devobj.custom_fields or {})
-                                    merged["mac_address"] = mac
-                                    devobj.custom_fields = merged
-                                    devobj.save()
+                                    self._save_cf_delta(devobj, {"mac_address": mac})
                                     existing_by_mac.setdefault(mac, row)
                             except Exception as e:
                                 logger.debug("sync_access_tracker: backfill mac %s failed: %s", mac, e)
@@ -3860,7 +3811,7 @@ class SyncMixin:
                             try:
                                 devobj = self.nb.dcim.devices.get(row["id"])
                                 if devobj:
-                                    merged = dict(devobj.custom_fields or {})
+                                    merged = {}
                                     if start_time:
                                         merged["last_seen"] = start_time
                                     if nas_ip:
@@ -3869,8 +3820,8 @@ class SyncMixin:
                                         merged["switch_port"] = nas_port
                                     if nas_name:
                                         merged["switch_name"] = nas_name
-                                    devobj.custom_fields = merged
-                                    devobj.save()
+                                    if merged:
+                                        self._save_cf_delta(devobj, merged)
                             except Exception as e:
                                 logger.debug("sync_access_tracker: refresh %s failed: %s", mac, e)
                         # Filling the IP counts as a push; otherwise the device was simply already
@@ -3907,7 +3858,7 @@ class SyncMixin:
                     # just logged.
                     try:
                         # Ownership tag, MAC and switch-sighting fields.
-                        merged = dict(devobj.custom_fields or {})
+                        merged = {}
                         merged["discovered_from"] = "cppm-access-tracker"
                         merged["mac_address"] = mac
                         if nas_ip:
@@ -3918,8 +3869,7 @@ class SyncMixin:
                             merged["switch_name"] = nas_name
                         if start_time:
                             merged["last_seen"] = start_time
-                        devobj.custom_fields = merged
-                        devobj.save()
+                        self._save_cf_delta(devobj, merged)
                     except Exception as e:
                         logger.debug("sync_access_tracker: cf tag skipped: %s", e)
                     # Journal the creation.

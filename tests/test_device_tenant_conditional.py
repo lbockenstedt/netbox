@@ -45,17 +45,21 @@ def engine(responses):
     return eng
 
 
-def device(owner, device_id=7):
+def device(owner, device_id=7, marker="auto"):
     """Return a detail representation with a tenant."""
-    return {"id": device_id, "tenant": None if owner is None else {"id": owner}}
+    if marker == "auto":
+        marker = owner if owner is not None else 0
+    return {"id": device_id, "tenant": None if owner is None else {"id": owner},
+            "custom_fields": {"lm_auto_tenant_id": marker}}
 
 
 def test_conditional_patch_uses_detail_etag_and_expected_owner():
     eng = engine([Response(body=device(1)), Response(body=device(2))])
-    assert eng.set_device_tenant(7, 1, 2) == {
-        "status": "SUCCESS", "changed": True, "tenant_id": 2}
+    assert eng.set_device_tenant(7, 1, 2, "automatic") == {
+        "status": "SUCCESS", "changed": True, "tenant_id": 2, "lm_auto_tenant_id": 2}
     assert eng.calls[1] == ("PATCH", "/api/dcim/devices/7/",
-                            {"headers": {"If-Match": 'W/"one"'}, "json": {"tenant": 2}})
+                            {"headers": {"If-Match": 'W/"one"'}, "json": {
+                                "tenant": 2, "custom_fields": {"lm_auto_tenant_id": 2}}})
     eng.cache.clear.assert_called_once()
 
 
@@ -64,7 +68,7 @@ def test_conditional_patch_uses_detail_etag_and_expected_owner():
 ])
 def test_invalid_ids_never_read_or_write(device_id, expected, target):
     eng = engine([])
-    assert eng.set_device_tenant(device_id, expected, target)["code"] == "invalid_input"
+    assert eng.set_device_tenant(device_id, expected, target, "automatic")["code"] == "invalid_input"
     assert eng.calls == []
 
 
@@ -79,7 +83,7 @@ def test_invalid_ids_never_read_or_write(device_id, expected, target):
 ])
 def test_read_failures_never_patch(reply, code):
     eng = engine([reply])
-    assert eng.set_device_tenant(7, 1, 2)["code"] == code
+    assert eng.set_device_tenant(7, 1, 2, "automatic")["code"] == code
     assert len(eng.calls) == 1
 
 
@@ -95,14 +99,44 @@ def test_read_failures_never_patch(reply, code):
 ])
 def test_patch_failures_are_reported_without_retry(reply, code):
     eng = engine([Response(body=device(1)), reply])
-    assert eng.set_device_tenant(7, 1, 2)["code"] == code
+    assert eng.set_device_tenant(7, 1, 2, "automatic")["code"] == code
     assert len(eng.calls) == 2
     eng.cache.clear.assert_called_once()
 
 
 def test_noop_does_not_patch():
     eng = engine([Response(body=device(2))])
-    assert eng.set_device_tenant(7, 2, 2)["changed"] is False
+    assert eng.set_device_tenant(7, 2, 2, "automatic")["changed"] is False
+    assert len(eng.calls) == 1
+
+
+@pytest.mark.parametrize("marker", [None, -1, True, "1", 2])
+def test_automatic_move_rejects_unknown_or_mismatched_marker(marker):
+    eng = engine([Response(body=device(1, marker=marker))])
+    assert eng.set_device_tenant(7, 1, 2, "automatic")["code"] == "ownership_unknown"
+    assert len(eng.calls) == 1
+
+
+def test_automatic_move_accepts_explicit_unassigned_marker():
+    eng = engine([Response(body=device(None)), Response(body=device(2))])
+    assert eng.set_device_tenant(7, None, 2, "automatic")["status"] == "SUCCESS"
+    assert eng.calls[1][2]["json"]["custom_fields"] == {"lm_auto_tenant_id": 2}
+
+
+def test_manual_move_clears_legacy_marker_and_can_pin_same_tenant():
+    eng = engine([Response(body=device(1, marker="invalid")),
+                  Response(body=device(1, marker=None))])
+    result = eng.set_device_tenant(7, 1, 1, "manual")
+    assert result["status"] == "SUCCESS"
+    assert eng.calls[1][2]["json"] == {
+        "tenant": 1, "custom_fields": {"lm_auto_tenant_id": None}}
+
+
+def test_mode_and_provisioned_field_are_required():
+    eng = engine([])
+    assert eng.set_device_tenant(7, 1, 2)["code"] == "invalid_input"
+    eng = engine([Response(body={"id": 7, "tenant": {"id": 1}, "custom_fields": {}})])
+    assert eng.set_device_tenant(7, 1, 2, "manual")["code"] == "unsupported"
     assert len(eng.calls) == 1
 
 
@@ -127,15 +161,15 @@ def test_concurrent_change_is_rejected_by_receiver():
 
     eng._api_detail_request = request
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda target: eng.set_device_tenant(7, 1, target), (2, 3)))
+        results = list(pool.map(lambda target: eng.set_device_tenant(7, 1, target, "automatic"), (2, 3)))
     assert sorted(result["status"] for result in results) == ["ERROR", "SUCCESS"]
     assert next(result for result in results if result["status"] == "ERROR")["code"] == "conflict"
 
 
 def test_timed_out_write_is_not_reported_as_success_or_retried():
     eng = engine([Response(body=device(1)), requests.Timeout(), Response(body=device(2))])
-    assert eng.set_device_tenant(7, 1, 2)["code"] == "outcome_unknown"
-    assert eng.set_device_tenant(7, 1, 2)["code"] == "tenant_changed"
+    assert eng.set_device_tenant(7, 1, 2, "automatic")["code"] == "outcome_unknown"
+    assert eng.set_device_tenant(7, 1, 2, "automatic")["code"] == "tenant_changed"
     assert [call[0] for call in eng.calls] == ["GET", "PATCH", "GET"]
 
 
@@ -164,6 +198,57 @@ def test_dispatch_requires_expected_tenant_and_inventory_is_fresh():
         await sp.handle_command("NETBOX_GET_DEVICES", {"include_tenant": True})
     asyncio.run(run())
     assert sp.engine.get_devices.call_count == 2
+
+
+def test_owned_nw_command_requires_marker_and_bypasses_inventory_queue():
+    sp = NetboxSpoke.__new__(NetboxSpoke)
+    sp._picklist_cache = {}
+    sp.engine = Mock()
+    sp.engine.sync_nw_device.return_value = {
+        "status": "SUCCESS", "ownership_created": True, "auto_tenant_id": 0}
+
+    async def run():
+        missing = await sp.handle_command("NETBOX_SYNC_NW_DEVICE_OWNED", {})
+        assert missing["code"] == "invalid_input"
+        result = await sp.handle_command("NETBOX_SYNC_NW_DEVICE_OWNED", {
+            "device": {"id": "nw"}, "auto_tenant_id": 0})
+        assert result["ownership_created"] is True
+    asyncio.run(run())
+    assert sp.engine.sync_nw_device.call_args.kwargs["auto_tenant_id"] == 0
+    assert "NETBOX_SYNC_NW_DEVICE_OWNED" not in sp.BACKGROUND_COMMANDS
+
+
+def test_sweep_dispatch_propagates_dedupe_pending():
+    sp = NetboxSpoke.__new__(NetboxSpoke)
+    sp._picklist_cache = {}
+    sp.engine = Mock()
+    sp.engine.staleness_sweep.return_value = {"status": "SUCCESS", "errors": 0}
+    sp.engine.dedupe_devices.return_value = {
+        "status": "PARTIAL", "errors": 1, "ownership_pending": [42], "message": "pending"}
+    result = asyncio.run(sp.handle_command("NETBOX_STALENESS_SWEEP", {}))
+    assert result["status"] == "PARTIAL"
+    assert result["ownership_pending"] == [42]
+    assert result["errors"] == 1
+
+
+@pytest.mark.parametrize("rows", [
+    [], [{"id": True, "slug": "tenant-a"}], [{"id": 1, "slug": "other"}],
+    [{"id": 1, "slug": "tenant-a"}, {"id": 2, "slug": "tenant-a"}],
+])
+def test_fresh_tenant_slug_lookup_rejects_unknown_or_ambiguous(rows):
+    eng = engine([])
+    eng._api_get_all = Mock(return_value=rows)
+    assert eng.resolve_tenant_slug("tenant-a")["code"] == "tenant_unknown"
+    eng._api_get_all.assert_called_once_with("/api/tenancy/tenants/",
+                                             {"slug": "tenant-a", "limit": 2},
+                                             max_pages=2, meta={})
+
+
+def test_fresh_tenant_slug_lookup_returns_verified_identity():
+    eng = engine([])
+    eng._api_get_all = Mock(return_value=[{"id": 7, "slug": "tenant-a"}])
+    assert eng.resolve_tenant_slug("tenant-a") == {
+        "status": "SUCCESS", "tenant": {"id": 7, "slug": "tenant-a"}}
 
 
 def test_detail_requests_do_not_follow_redirects():

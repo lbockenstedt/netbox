@@ -172,12 +172,14 @@ def test_value_written_by_another_sync_mid_batch_is_not_reverted():
     # (cppm, nw) changes a custom field afterwards, our later PATCH of a
     # DIFFERENT key must not write the listing's old value back.
     f, feed = _world(n_owned=1)
+    f.db["devices"][100]["custom_fields"]["lm_auto_tenant_id"] = 1
     feed[0]["source_switch_port"] = "1/1/7"
     eng = make_engine(NetboxEngine, f)
     orig = eng._prefetch_primary_ips
 
     def _concurrent_writer(run, incoming):
         f.db["devices"][100]["custom_fields"]["switch_name"] = "set-by-other-sync"
+        f.db["devices"][100]["custom_fields"]["lm_auto_tenant_id"] = None
         return orig(run, incoming)
 
     eng._prefetch_primary_ips = _concurrent_writer
@@ -185,6 +187,7 @@ def test_value_written_by_another_sync_mid_batch_is_not_reverted():
     cf = f.db["devices"][100]["custom_fields"]
     assert cf["switch_name"] == "set-by-other-sync"
     assert cf["switch_port"] == "1/1/7"
+    assert cf["lm_auto_tenant_id"] is None
 
 
 def test_device_matched_twice_in_one_batch_sees_first_records_writes():
@@ -242,7 +245,7 @@ def test_create_path_rereads_the_new_device_before_setting_primary_ip():
 
 # ── listing / identities / deletes ────────────────────────────────────────
 
-def test_other_tenants_mac_is_adopted_and_tenant_rows_win():
+def test_other_tenants_mac_is_pending_and_not_duplicated():
     # 2d95909: MAC is global — a t1 record whose MAC only t2 has recorded
     # updates t2's device instead of minting a duplicate.
     f, _ = _world()
@@ -250,7 +253,9 @@ def test_other_tenants_mac_is_adopted_and_tenant_rows_win():
     _add_device(f, 300, "DEVICE-AABBCC000202", mac, "", "",
                 {"discovered_from": "Network Devices", "mac_address": mac}, tenant_id=2)
     _, res = _sync(f, [{"ip": "", "mac": mac, "hostname": ""}])
-    assert res["pushed"] == 1, res
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [300], res
+    assert res["pushed"] == 0
+    assert not _writes(f)
     assert len(f.db["devices"]) == 1
 
 
@@ -320,17 +325,15 @@ def test_a_rejected_bulk_batch_is_retried_device_by_device():
     assert cf == {100: "1/1/9", 103: None, 106: "1/1/9"}
 
 
-def test_untenanted_device_holding_the_ip_is_matched_and_adopted():
-    # A device that lost its tenant still owns the tenant's IP: an IP-only
-    # sighting updates it (and tenants it) instead of creating a duplicate
-    # whose IP reassign fails.
+def test_untenanted_device_holding_the_ip_waits_for_ownership_decision():
     f, _ = _world()
     _add_device(f, 300, "DEVICE-AABBCC000303", "aa:bb:cc:00:03:03", "10.1.0.50", "",
                 {"discovered_from": "Network Devices"}, tenant_id=None)
     f.db["ip-addresses"][302]["tenant_id"] = 1
     _, res = _sync(f, [{"ip": "10.1.0.50", "mac": "", "hostname": ""}], source="Network Sweep")
-    assert res["pushed"] == 1 and res["errors"] == 0, res
-    assert list(f.db["devices"]) == [300] and f.db["devices"][300]["tenant_id"] == 1
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [300]
+    assert res["pushed"] == 0 and res["errors"] == 1, res
+    assert list(f.db["devices"]) == [300] and f.db["devices"][300]["tenant_id"] is None
 
 
 def test_untenanted_device_on_another_tenants_ip_is_not_adopted():
@@ -369,13 +372,52 @@ def test_replace_delete_of_a_device_already_gone_is_a_silent_noop():
     assert (res["deleted"], res["errors"]) == (0, 0)
 
 
-def test_replace_delete_removes_vanished_owned_device_and_its_ip():
+def test_replace_delete_leaves_auto_owned_device_and_its_ip_pending():
+    f, feed = _world(n_owned=2)
+    f.db["devices"][103]["custom_fields"].pop("last_seen")
+    f.db["devices"][103]["custom_fields"]["lm_auto_tenant_id"] = 1
+    _, res = _sync(f, feed[:1], replace=True)
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [103]
+    assert res["deleted"] == 0, res
+    assert 103 in f.db["devices"] and 105 in f.db["ip-addresses"]
+    assert 100 in f.db["devices"]
+
+
+def test_replace_delete_leaves_unknown_ownership_pending():
     f, feed = _world(n_owned=2)
     f.db["devices"][103]["custom_fields"].pop("last_seen")
     _, res = _sync(f, feed[:1], replace=True)
-    assert res["deleted"] == 1, res
-    assert 103 not in f.db["devices"] and 105 not in f.db["ip-addresses"]
-    assert 100 in f.db["devices"]
+    assert res["status"] == "PARTIAL"
+    assert res["ownership_pending"] == [103]
+    assert 103 in f.db["devices"]
+    assert not any(m == "DELETE" and p == "/api/dcim/devices/103/"
+                   for m, p, _, _ in f.log)
+
+
+def test_replace_delete_leaves_entire_batch_when_one_candidate_is_unknown():
+    f, feed = _world(n_owned=3)
+    for dev_id in (103, 106):
+        f.db["devices"][dev_id]["custom_fields"].pop("last_seen")
+    f.db["devices"][103]["custom_fields"]["lm_auto_tenant_id"] = 1
+    _, res = _sync(f, feed[:1], replace=True)
+    assert res["status"] == "PARTIAL"
+    assert res["ownership_pending"] == [103, 106]
+    assert res["deleted"] == 0
+    assert 103 in f.db["devices"] and 106 in f.db["devices"]
+
+
+def test_replace_delete_remains_pending_after_cached_marker_cleared():
+    f, feed = _world(n_owned=2)
+    f.db["devices"][103]["custom_fields"].pop("last_seen")
+    f.db["devices"][103]["custom_fields"]["lm_auto_tenant_id"] = 1
+    eng = make_engine(NetboxEngine, f)
+    eng._all_devices_cached()
+    f.db["devices"][103]["custom_fields"]["lm_auto_tenant_id"] = None
+    res = eng.sync_devices(feed[:1], tenant_slug="t1", replace=True,
+                           defaults={"site": "lab"})
+    assert res["status"] == "PARTIAL"
+    assert res["ownership_pending"] == [103]
+    assert 103 in f.db["devices"]
 
 
 def test_replace_leaves_a_vanished_seen_device_to_the_staleness_sweep():
@@ -531,21 +573,21 @@ def test_repeated_nw_pushes_never_page_the_device_list():
     assert device_listings() == ["limit=500&name__ie=sw2&tenant_id=1"]
 
 
-def test_replace_syncs_and_deletes_reuse_the_cached_listing():
-    # Paging every device on each replace sync and after each delete was most
-    # of NetBox's load. The vanished device is found from the cache, and the
-    # delete updates the cache, so no device listing is read at all.
+def test_replace_pending_reuses_the_cached_listing():
+    # Reporting a vanished candidate must not force another full device listing.
     f, feed = _world(n_owned=3)
     eng = make_engine(NetboxEngine, f)
     eng.sync_devices(feed, tenant_slug="t1", replace=True, defaults={"site": "lab"})
     f.db["devices"][103]["custom_fields"].pop("last_seen")
+    f.db["devices"][103]["custom_fields"]["lm_auto_tenant_id"] = 1
     f.db["devices"][103]["last_updated"] = f._stamp()  # NetBox stamps every edit
     eng.reconcile_device_cache("t1")  # the daily reconcile sees the edit
     f.log.clear()
     res = eng.sync_devices(feed[:1] + feed[2:], tenant_slug="t1", replace=True,
                            defaults={"site": "lab"})
-    assert res["deleted"] == 1, res
-    assert 103 not in {r["id"] for r in eng._all_devices_cached()}  # tombstoned
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [103]
+    assert res["deleted"] == 0, res
+    assert 103 in {r["id"] for r in eng._all_devices_cached()}
     eng.sync_devices(feed[:1] + feed[2:], tenant_slug="t1", replace=True,
                      defaults={"site": "lab"})
     full = [q for m, p, q, _ in f.log

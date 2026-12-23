@@ -102,6 +102,94 @@ def test_sync_nw_device_creates_device_interfaces_and_primary_ip():
     assert dev_obj.primary_ip4 == 9000
 
 
+def test_owned_nw_create_stamps_unassigned_marker_in_post():
+    eng = _engine()
+    obj = _Obj(id=100, name="sw1", custom_fields={"lm_auto_tenant_id": 0})
+    obj.tenant = None
+    eng.nb.dcim.devices.create.return_value = obj
+
+    res = eng.sync_nw_device(device=_DEV, interfaces=[], defaults=_DEFAULTS, auto_tenant_id=0)
+
+    assert res["status"] == "SUCCESS"
+    assert res["ownership_created"] is True and res["auto_tenant_id"] == 0
+    assert eng.nb.dcim.devices.create.call_args.kwargs["custom_fields"] == {"lm_auto_tenant_id": 0}
+
+
+def test_owned_nw_create_does_not_claim_unconfirmed_or_failed_post():
+    eng = _engine()
+    eng.nb.dcim.devices.create.return_value = _Obj(id=100, name="sw1")
+    res = eng.sync_nw_device(device=_DEV, interfaces=[], defaults=_DEFAULTS, auto_tenant_id=0)
+    assert res["code"] == "outcome_unknown"
+    eng.nb.dcim.devices.create.side_effect = TimeoutError("late response")
+    res = eng.sync_nw_device(device=_DEV, interfaces=[], defaults=_DEFAULTS, auto_tenant_id=0)
+    assert res["code"] == "outcome_unknown"
+
+
+def test_owned_nw_sync_never_stamps_matched_device():
+    row = {"id": 7, "name": "sw1", "custom_fields": {"nw_device_id": "nw-1"}}
+    eng = _engine(existing_devices=[row])
+    eng.nb.dcim.devices.get.return_value = _Obj(id=7, name="sw1", custom_fields=row["custom_fields"])
+    eng.nb.dcim.devices.get.return_value.tenant = None
+    res = eng.sync_nw_device(device=_DEV, interfaces=[], defaults=_DEFAULTS, auto_tenant_id=0)
+    assert res["status"] == "SUCCESS" and res["ownership_created"] is False
+    eng.nb.dcim.devices.create.assert_not_called()
+    assert "lm_auto_tenant_id" not in eng.nb.dcim.devices.get.return_value.custom_fields
+
+
+def test_owned_nw_sync_leaves_other_tenants_match_untouched():
+    row = {"id": 7, "name": "sw1", "tenant": {"id": 2},
+           "custom_fields": {"nw_device_id": "nw-1"}}
+    eng = _engine(existing_devices=[row])
+    obj = _Obj(id=7, name="sw1", custom_fields=row["custom_fields"])
+    obj.tenant = _Obj(id=2)
+    eng.nb.dcim.devices.get.return_value = obj
+    result = eng.sync_nw_device(device=_DEV, interfaces=[], defaults=_DEFAULTS, auto_tenant_id=0)
+    assert result["status"] == "PARTIAL"
+    assert result["ownership_pending"] == [7]
+    obj.save.assert_not_called()
+    eng.nb.dcim.devices.create.assert_not_called()
+
+
+def test_nw_refresh_sends_only_changed_custom_fields():
+    row = {"id": 7, "name": "sw1", "custom_fields": {
+        "nw_device_id": "nw-1", "lm_auto_tenant_id": 7}}
+    eng = _engine(existing_devices=[row])
+    obj = _Obj(id=7, name="sw1", custom_fields=row["custom_fields"])
+    sent = []
+    obj.save.side_effect = lambda: sent.append(dict(obj.custom_fields))
+    eng.nb.dcim.devices.get.return_value = obj
+    result = eng.sync_nw_device(device=_DEV, interfaces=[], defaults=_DEFAULTS)
+    assert result["status"] == "SUCCESS"
+    assert sent and "lm_auto_tenant_id" not in sent[0]
+
+
+def test_owned_nw_sync_rejects_unresolved_or_mismatched_tenant():
+    eng = _engine()
+    res = eng.sync_nw_device(device=_DEV, interfaces=[], tenant_slug="missing",
+                             defaults=_DEFAULTS, auto_tenant_id=0)
+    assert res["code"] == "tenant_unknown"
+    eng.nb.dcim.devices.create.assert_not_called()
+
+
+def test_owned_nw_create_requires_and_returns_matching_resolved_tenant():
+    eng = _engine()
+    eng.resolve_tenant_slug = MagicMock(return_value={
+        "status": "SUCCESS", "tenant": {"id": 7, "slug": "tenant-a"}})
+    obj = _Obj(id=100, name="sw1", custom_fields={"lm_auto_tenant_id": 7})
+    obj.tenant = _Obj(id=7)
+    eng.nb.dcim.devices.create.return_value = obj
+    result = eng.sync_nw_device(device=_DEV, interfaces=[], tenant_slug="tenant-a",
+                                defaults=_DEFAULTS, auto_tenant_id=7)
+    assert result["ownership_created"] is True and result["auto_tenant_id"] == 7
+    assert eng.nb.dcim.devices.create.call_args.kwargs["tenant"] == 7
+    assert eng.nb.dcim.devices.create.call_args.kwargs["custom_fields"] == {"lm_auto_tenant_id": 7}
+    eng.nb.dcim.devices.create.reset_mock()
+    mismatch = eng.sync_nw_device(device=_DEV, interfaces=[], tenant_slug="tenant-a",
+                                  defaults=_DEFAULTS, auto_tenant_id=8)
+    assert mismatch["code"] == "invalid_input"
+    eng.nb.dcim.devices.create.assert_not_called()
+
+
 def test_sync_nw_device_adopts_interface_the_listing_missed():
     # NetBox already has vlan1 on the device but the listing came back empty:
     # update it in place instead of a create that 400s as a duplicate.
@@ -633,7 +721,7 @@ def test_ipmi_link_without_host_device_only_marks_the_controller():
     eng.nb.dcim.devices.create.assert_not_called()
 
 
-def test_sync_nw_device_merges_sibling_mac_stub_into_the_polled_device():
+def test_sync_nw_device_leaves_sibling_stub_merge_pending():
     real = {"id": 7, "name": "SW-OLD", "serial": "SN1",
             "custom_fields": {"nw_device_id": "nw-1", "mac_address": "ec:50:aa:f4:5b:01"}}
     stub = {"id": 8, "name": "SW-STUB", "serial": "",
@@ -651,10 +739,11 @@ def test_sync_nw_device_merges_sibling_mac_stub_into_the_polled_device():
         device={"id": "nw-1", "name": "SW-OLD", "serial": "SN1", "mac": "ec:50:aa:f4:5b:01",
                 "address": "10.0.0.1", "object_type": "aos_switch"},
         interfaces=[], tenant_slug="", defaults=_DEFAULTS)
-    assert res["status"] == "SUCCESS", res
-    stub_obj.delete.assert_called_once()
-    assert stub_ip.assigned_object_id == 555
-    assert stub_obj.primary_ip4 is None
+    assert res["status"] == "PARTIAL", res
+    assert "sibling merge pending" in res["message"]
+    stub_obj.delete.assert_not_called()
+    assert stub_obj.primary_ip4 == 6828
+    stub_ip.save.assert_not_called()
 
 
 def test_sync_nw_device_leaves_another_tenants_sibling_mac_device_alone():
@@ -693,3 +782,21 @@ def test_merge_stub_device_refuses_stub_with_different_serial():
     stub.serial = ""
     eng._merge_device_into.return_value = True
     assert eng.merge_stub_device(8, "nw-1", "SN1") == {"status": "SUCCESS", "merged": True}
+
+
+def test_merge_stub_device_leaves_cross_tenant_records_pending():
+    eng = _engine()
+    eng._api_get_all = MagicMock(return_value=[{"id": 7, "custom_fields": {"nw_device_id": "nw-1"}}])
+    target, stub = _Obj(id=7, name="TARGET"), _Obj(id=8, name="STUB")
+    target.tenant, stub.tenant = _Obj(id=1), _Obj(id=2)
+    target.custom_fields["lm_auto_tenant_id"] = 1
+    stub.custom_fields["lm_auto_tenant_id"] = 2
+    stub.serial = ""
+    eng.nb.dcim.devices.get = MagicMock(side_effect=lambda ident: {7: target, 8: stub}[ident])
+    result = eng.merge_stub_device(8, "nw-1", "SN1")
+    assert result["status"] == "PARTIAL"
+    assert result["ownership_pending"] == [8]
+    target.save.assert_not_called()
+    stub.save.assert_not_called()
+    stub.delete.assert_not_called()
+    eng.nb.ipam.ip_addresses.filter.assert_not_called()

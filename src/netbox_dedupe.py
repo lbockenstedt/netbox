@@ -140,11 +140,9 @@ class DedupeMixin:
         """Find (and, when ``apply``, merge) duplicate devices sharing a serial
         or MAC.
 
-        Groups devices transitively by shared serial / MAC (union-find), elects
-        the most-complete SURVIVOR per group, and — only when ``apply=True`` —
-        merges the rest into it (gap-only identity/custom-field backfill,
-        best-effort IP re-point, then delete). ``apply=False`` (default) is a
-        DRY RUN: it reports the groups it would merge and changes nothing.
+        Groups devices transitively by shared serial / MAC (union-find) and
+        proposes the most-complete survivor. Apply requests are reported
+        pending, because the required device delete cannot be conditional.
 
         ``tenant_slug`` scopes the scan to one tenant (recommended); empty scans
         all devices. Returns ``{status, scanned, groups, merged, deleted,
@@ -160,6 +158,7 @@ class DedupeMixin:
         errors = 0
         first_err: Optional[str] = None
         groups_out: List[Dict[str, Any]] = []
+        ownership_pending = []
         # Outer try: any unexpected error is reported as an ERROR result, never raised.
         try:
             # Fetch every device (optionally only one tenant's), 500 per page.
@@ -279,6 +278,7 @@ class DedupeMixin:
                         # Count the failure, remember the first message, keep going.
                         except Exception as e:
                             errors += 1
+                            ownership_pending.append(dupe["id"])
                             if first_err is None:
                                 first_err = f"merge {dupe.get('id')}→{survivor.get('id')}: {e}"
                             logger.debug("dedupe: merge %s into %s failed: %s",
@@ -304,7 +304,7 @@ class DedupeMixin:
             # Final result.
             return {"status": status, "scanned": scanned, "groups": groups_out,
                     "merged": merged, "deleted": deleted, "errors": errors,
-                    "applied": bool(apply), "message": msg}
+                    "applied": bool(apply), "message": msg, "ownership_pending": ownership_pending}
         except Exception as e:
             # Unexpected failure: return what was gathered so far plus an error.
             logger.warning("dedupe_devices failed: %s", e)
@@ -313,87 +313,5 @@ class DedupeMixin:
                     "errors": errors + 1, "applied": bool(apply)}
 
     def _merge_device(self, survivor: dict, dupe: dict) -> bool:
-        """Merge ``dupe`` into ``survivor``: gap-only backfill of the survivor's
-        identity + custom fields from the duplicate (NEVER clobbering data the
-        survivor already has — network hardware is source of truth and the
-        survivor is the most complete record), re-point the duplicate's IP
-        addresses to the survivor (best-effort), then delete the duplicate.
-        Returns True when the duplicate was deleted."""
-        # Load both live records (the rows above may be from the bulk listing).
-        sobj = self.nb.dcim.devices.get(survivor["id"])
-        dobj = self.nb.dcim.devices.get(dupe["id"])
-        # Duplicate already gone: nothing to merge.
-        if not dobj:
-            return False
-        # Survivor exists: backfill its gaps from the duplicate.
-        if sobj:
-            changed = False
-            # Native serial (fill-gap).
-            if not str(getattr(sobj, "serial", "") or "").strip():
-                dserial = str(getattr(dobj, "serial", "") or "").strip() \
-                    or str(dupe.get("serial") or "").strip()
-                if dserial:
-                    sobj.serial = dserial
-                    changed = True
-            # Custom-field gaps (mac/nw id/switch topology/discovered_from).
-            scf = dict(getattr(sobj, "custom_fields", {}) or {})
-            dcf = dict(getattr(dobj, "custom_fields", {}) or {})
-            for k in ("mac_address", "nw_device_id", "switch_ip", "switch_port",
-                      "switch_name", "discovered_from", "last_seen"):
-                # Copy only when the survivor's value is empty and the duplicate has one.
-                if not str(scf.get(k) or "").strip() and str(dcf.get(k) or "").strip():
-                    scf[k] = dcf[k]
-                    changed = True
-            # Save once if anything was filled in.
-            if changed:
-                sobj.custom_fields = scf
-                sobj.save()
-            # Re-point the duplicate's IPs onto the survivor (best-effort). An
-            # IP is assigned to an interface, so land them on a 'merged'
-            # interface of the survivor; if the API path differs, deleting the
-            # duplicate below still frees the IPs (assigned_object goes null).
-            try:
-                self._repoint_ips(sobj, dobj)
-            except Exception as e:
-                # IP re-point is best-effort; the delete still frees the IPs.
-                logger.debug("dedupe: repoint IPs %s→%s skipped: %s",
-                             dupe.get("id"), survivor.get("id"), e)
-        # Record the merge in the duplicate's journal (audit trail), then delete it.
-        self._journal("dcim.device", dupe["id"], "dedupe-merge",
-                      note=f"merged duplicate into device {survivor['id']}")
-        dobj.delete()
-        return True
-
-    def _repoint_ips(self, sobj, dobj) -> None:
-        """Re-assign every IP address of the duplicate device to a 'merged'
-        interface on the survivor so the address→device link survives the
-        delete. Best-effort; caller guards exceptions."""
-        # IPs assigned to any interface of the duplicate device.
-        ips = list(self.nb.ipam.ip_addresses.filter(device_id=dobj.id))
-        # None: nothing to move.
-        if not ips:
-            return
-        iface = None
-        # Find or create a "merged" interface on the survivor to hold the IPs.
-        try:
-            existing = list(self.nb.dcim.interfaces.filter(
-                device=sobj.id, name="merged"))
-            iface = existing[0] if existing else self.nb.dcim.interfaces.create(
-                device=sobj.id, name="merged", type="other")
-        except Exception as e:
-            # Cannot create the interface: leave the IPs (the delete will unassign them).
-            logger.debug("dedupe: survivor merged-iface create skipped: %s", e)
-            return
-        # No interface returned: nothing to attach to.
-        if not iface:
-            return
-        # Move each IP; a failure on one does not stop the others.
-        for ip in ips:
-            try:
-                ip.assigned_object_type = "dcim.interface"
-                ip.assigned_object_id = iface.id
-                ip.save()
-            except Exception as e:
-                # This IP could not be moved; it is freed when the duplicate is deleted.
-                logger.debug("dedupe: repoint ip %s skipped: %s",
-                             getattr(ip, "address", "?"), e)
+        """Leave duplicate devices unchanged without a conditional delete."""
+        raise RuntimeError("device merge pending: conditional deletion unavailable")

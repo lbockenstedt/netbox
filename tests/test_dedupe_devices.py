@@ -80,7 +80,22 @@ def test_dedupe_transitive_serial_then_mac_one_group():
     assert set([g["survivor_id"]] + g["duplicate_ids"]) == {1, 2, 3}
 
 
-def test_dedupe_apply_merges_backfills_and_deletes():
+def test_dedupe_does_not_merge_matching_serial_across_tenants():
+    rows = [_row(1, serial="SN-1"), _row(2, serial="SN-1")]
+    rows[0]["tenant"] = {"id": 1, "slug": "one"}
+    rows[1]["tenant"] = {"id": 2, "slug": "two"}
+    rows[0]["custom_fields"]["lm_auto_tenant_id"] = 1
+    rows[1]["custom_fields"]["lm_auto_tenant_id"] = 2
+    eng = _engine(rows)
+    res = eng.dedupe_devices(apply=True)
+    assert res["status"] == "PARTIAL"
+    assert res["ownership_pending"]
+    assert res["merged"] == 0 and res["deleted"] == 0
+    eng.nb.dcim.devices.get.assert_not_called()
+    eng.nb.ipam.ip_addresses.filter.assert_not_called()
+
+
+def test_dedupe_apply_leaves_merge_pending():
     # Survivor should be the most complete (id 2: serial+mac+real type). The
     # duplicate (id 1) carries an nw_device_id the survivor lacks → backfilled.
     survivor_row = _row(2, name="sw", serial="SN-1", mac="aa:bb:cc:dd:ee:01",
@@ -94,18 +109,18 @@ def test_dedupe_apply_merges_backfills_and_deletes():
     eng.nb.dcim.devices.get = MagicMock(side_effect=lambda i: {2: sobj, 1: dobj}[i])
 
     res = eng.dedupe_devices(apply=True)
-    assert res["status"] == "SUCCESS", res
+    assert res["status"] == "PARTIAL", res
     assert res["applied"] is True
-    assert res["merged"] == 1
-    assert res["deleted"] == 1
-    # Duplicate deleted; survivor kept.
-    dobj.delete.assert_called_once()
+    assert res["merged"] == 0
+    assert res["deleted"] == 0
+    # Neither candidate is mutated.
+    dobj.delete.assert_not_called()
     sobj.delete.assert_not_called()
-    # nw_device_id gap backfilled onto the survivor.
-    assert sobj.custom_fields.get("nw_device_id") == "nw-77"
+    # No fields are backfilled.
+    assert sobj.custom_fields.get("nw_device_id") is None
 
 
-def test_dedupe_survivor_backfills_serial_from_dupe_when_missing():
+def test_dedupe_does_not_backfill_pending_merge():
     survivor_row = _row(5, name="by-mac", mac="aa:bb:cc:dd:ee:02")
     dupe_row = _row(6, name="by-serial", serial="SN-9", mac="aa:bb:cc:dd:ee:02")
     eng = _engine([survivor_row, dupe_row])
@@ -117,8 +132,9 @@ def test_dedupe_survivor_backfills_serial_from_dupe_when_missing():
     eng.nb.dcim.devices.get = MagicMock(side_effect=lambda i: {6: sobj, 5: dobj}[i])
     res = eng.dedupe_devices(apply=True)
     assert res["groups"][0]["survivor_id"] == 6
-    assert res["merged"] == 1
-    dobj.delete.assert_called_once()
+    assert res["status"] == "PARTIAL"
+    assert res["merged"] == 0
+    dobj.delete.assert_not_called()
 
 
 def test_dedupe_no_duplicates_empty_groups():

@@ -55,7 +55,8 @@ class StalenessMixin:
                         delete_days: int = 30) -> Dict[str, Any]:
         """Cluster-wide age-out of sync-owned NetBox objects.
 
-        For every device / VM / unassigned IP that carries a ``last_seen``
+        Device actions are report-only pending a fenced ownership decision.
+        For every VM / unassigned IP that carries a ``last_seen``
         custom field (i.e. a sync touched it — hand-managed objects have none
         and are never swept):
           • not seen for ``stale_days`` (default 7) and not already offline →
@@ -76,6 +77,7 @@ class StalenessMixin:
         scanned = 0; decommissioned = 0; deleted = 0; revived = 0; ip_freed = 0; errors = 0
         first_err: Optional[str] = None
         per_tenant: Dict[str, Dict[str, int]] = {}
+        ownership_pending = []
 
         def _bucket(slug: str) -> Dict[str, int]:
             """Return (creating if needed) the per-tenant counter dict for ``slug``."""
@@ -111,10 +113,7 @@ class StalenessMixin:
             """Bring an offline object back: status active and decommission clock cleared."""
             obj.status = "active"
             # Clear the decommission timestamp and save both changes together.
-            m = dict(obj.custom_fields or {})
-            m["decommissioned_at"] = None
-            obj.custom_fields = m
-            obj.save()
+            self._save_cf_delta(obj, {"decommissioned_at": None})
 
         # One "now" stamp used for every decommission in this run.
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -204,7 +203,6 @@ class StalenessMixin:
                     continue  # never swept (hand-managed)
                 # Count the row and work out its tenant and age; unparsable age is skipped.
                 scanned += 1
-                tslug = _tenant_slug(row)
                 age = _age_days(ls)
                 if age is None:
                     continue
@@ -233,51 +231,8 @@ class StalenessMixin:
                 # Nothing to do for this row.
                 if action is None:
                     continue
-                # Per-object try so one failure does not stop the sweep.
-                try:
-                    # Fetch the live record we are about to change; skip if it vanished.
-                    obj = self.nb.dcim.devices.get(row["id"])
-                    if not obj:
-                        continue
-                    # Delete: removing the device also frees its IPs. Journal records why.
-                    if action == "delete":
-                        obj.delete()
-                        deleted += 1
-                        _bucket(tslug)["deleted"] += 1
-                        self._journal("dcim.device", row["id"], "staleness-sweep",
-                                       note=f"deleted: offline since {decomm}")
-                        continue
-                    # Revive: bring it back to active.
-                    if action == "revive":
-                        _revive(obj)
-                        revived += 1
-                        self._journal("dcim.device", row["id"], "staleness-sweep",
-                                       note=f"revived: seen {ls} after decommission {decomm}")
-                        continue
-                    # 7-day decommission: unseen past stale_days + not yet offline.
-                    try:
-                        obj.status = "offline"
-                        m = dict(obj.custom_fields or {})
-                        m["decommissioned_at"] = now_iso
-                        obj.custom_fields = m
-                        obj.save()
-                        decommissioned += 1
-                        _bucket(tslug)["decommissioned"] += 1
-                        self._journal("dcim.device", row["id"], "staleness-sweep",
-                                       note=f"decommissioned: not seen since {ls}")
-                    except Exception as e:
-                        # Decommission write failed: count it.
-                        errors += 1
-                        _bucket(tslug)["errors"] += 1
-                        if first_err is None:
-                            first_err = f"decomm device {row['id']}: {e}"
-                except Exception as e:
-                    # Any other per-device failure: count it and keep going.
-                    errors += 1
-                    _bucket(tslug)["errors"] += 1
-                    if first_err is None:
-                        first_err = f"device {row['id']}: {e}"
-                    logger.debug("staleness_sweep: device %s failed: %s", row["id"], e)
+                # Device cleanup remains report-only without a fenced ownership decision.
+                ownership_pending.append(row["id"])
 
             # ── VMs (cluster-wide; only those we own via proxmox_unique_id) ──
             # (vm_rows fetched up front for the global floor above.)
@@ -407,7 +362,8 @@ class StalenessMixin:
 
             # Summary line with all counters.
             msg = (f"swept {scanned} object(s): {decommissioned} decommissioned, "
-                   f"{revived} revived, {deleted} deleted, {ip_freed} IP(s) freed, {errors} errors")
+                   f"{revived} revived, {deleted} deleted, {ip_freed} IP(s) freed, "
+                   f"{len(ownership_pending)} device(s) pending, {errors} errors")
             # Errors: include the first one and log at WARNING.
             if errors and first_err:
                 msg += f" — first error: {first_err}"
@@ -416,10 +372,10 @@ class StalenessMixin:
                 # Clean run: log at INFO.
                 logger.info("staleness_sweep: %s", msg)
             # Final result for the Hub.
-            return {"status": "SUCCESS", "scanned": scanned,
+            return {"status": "PARTIAL" if ownership_pending else "SUCCESS", "scanned": scanned,
                     "decommissioned": decommissioned, "revived": revived, "deleted": deleted,
                     "ip_freed": ip_freed, "errors": errors, "message": msg,
-                    "per_tenant": per_tenant}
+                    "per_tenant": per_tenant, "ownership_pending": ownership_pending}
         except Exception as e:
             # Unexpected failure: return the counters gathered so far with an error.
             logger.error("staleness_sweep failed: %s", e)

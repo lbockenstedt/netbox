@@ -295,6 +295,23 @@ def test_import_idempotent_rerun_updates_not_duplicates():
     existing_dev.save.assert_called()  # position/face changed → saved
 
 
+def test_import_reports_unknown_manual_move_without_saving_device():
+    eng = _engine(tenants=[_Rec(id=7, slug="acme")], sites=[_Rec(id=3, slug="site-a")])
+    eng.nb.dcim.racks.get.return_value = _Rec(id=9001, name="R1", tenant=7)
+    existing = _Rec(id=8001, name="sw-01", serial="CN1", tenant=_Rec(id=5), device_type=123)
+    eng.nb.dcim.devices.get.return_value = existing
+    eng.set_device_tenant = MagicMock(return_value={
+        "status": "ERROR", "code": "outcome_unknown", "message": "unknown"})
+
+    res = eng.import_rack_layout(_selected([
+        {"name": "sw-01", "device_type": "3810M-24", "serial": "CN1"}]))
+
+    eng.set_device_tenant.assert_called_once_with(8001, 5, 7, "manual")
+    assert res["skipped_devices"] == 1
+    assert any("outcome_unknown" in item["message"] for item in res["errors"])
+    existing.save.assert_not_called()
+
+
 def test_import_unresolved_device_type_is_per_device_error_rack_still_imports():
     eng = _engine(
         tenants=[_Rec(id=7, slug="acme")],

@@ -249,7 +249,7 @@ def test_cache_follows_creates_updates_moves_and_deletes():
 
 # ── matching from the cache ─────────────────────────────────────────────────
 
-def test_cross_tenant_match_loads_the_full_row_from_that_tenants_file():
+def test_cross_tenant_match_is_pending_without_modification():
     # A MAC known only in tenant t2 matches a t1 record; the device is built
     # from t2's cached file, not fetched or duplicated.
     f = _world()
@@ -263,9 +263,10 @@ def test_cross_tenant_match_loads_the_full_row_from_that_tenants_file():
     eng._match_existing_device = lambda run, d: matched.append(match(run, d)) or matched[-1]
     res = eng.sync_devices([{"ip": "", "mac": mac, "hostname": "ws-01"}],
                            tenant_slug="t1", defaults={"site": "lab"})
-    assert res["status"] == "SUCCESS", res
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [100], res
     assert matched[0]["url"] and matched[0]["site"]["slug"] == "lab"
     assert [d["id"] for d in f.db["devices"].values()] == [100]
+    assert not [x for x in f.log if x[0] != "GET"]
     assert not [x for x in f.log if x[0] == "GET" and x[1] == "/api/dcim/devices/100/"]
     assert _listings(f) == []
 
@@ -425,22 +426,27 @@ def test_reconcile_reverts_scanner_fields_and_leaves_human_devices_alone():
     assert eng._device_cache().full_row(101)["name"] == "HUMAN-RENAMED"
 
 
-def test_reconcile_recreates_a_scanner_device_deleted_outside_lm():
+def test_reconcile_leaves_deleted_scanner_device_pending():
     f, eng = _reconcile_world()
     del f.db["devices"][100]
     del f.db["devices"][101]
     res = eng.reconcile_device_cache("t1")
-    assert res["changed"] == 1, res
-    (new,) = f.db["devices"].values()
-    assert new["name"] == "SW1" and new["serial"] == "S1"
-    assert new["custom_fields"]["nw_device_id"] == "nw-1"
-    assert new["custom_fields"]["discovered_from"] == "Network Devices"
-    # last_seen comes back too, so the staleness sweep can still retire it.
-    assert new["custom_fields"]["last_seen"] == f.db["devices"][new["id"]]["custom_fields"]["last_seen"]
-    assert new["custom_fields"]["last_seen"]
-    assert _records()[0]["action"] == "recreate"
-    # The human device is not recreated; it just leaves the cache.
-    assert sorted(r["id"] for r in eng._all_devices_cached()) == [new["id"]]
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [100]
+    assert res["changed"] == 0
+    assert not f.db["devices"]
+    assert eng._device_cache().full_row(100) is not None
+
+
+def test_recreate_does_not_trust_cached_automatic_owner_marker():
+    f, eng = _reconcile_world()
+    row = eng._device_cache().full_row(100)
+    row["custom_fields"]["lm_auto_tenant_id"] = 42
+    eng._device_cache().upsert([row], force=True)
+    del f.db["devices"][100]
+
+    res = eng.reconcile_device_cache("t1")
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [100]
+    assert all(d["name"] != "SW1" for d in f.db["devices"].values())
 
 
 def test_reconcile_leaves_deleted_a_scanner_device_not_seen_for_a_week():
@@ -477,19 +483,19 @@ def test_a_failed_revert_is_reported_and_tried_again_next_time():
     assert res["changed"] == 1 and f.db["devices"][100]["name"] == "SW1", res
 
 
-def test_a_failed_recreate_keeps_the_device_for_the_next_reconcile():
+def test_pending_recreate_remains_unmodified_on_the_next_reconcile():
     f, eng = _reconcile_world()
     del f.db["devices"][100]
     f.fail.add(("POST", "devices", "create"))
     res = eng.reconcile_device_cache("t1")
-    assert res["status"] == "ERROR", res
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [100], res
     # Retried within the hour, not a day later.
     assert eng._device_cache()._meta["reconcile"]["t1"] - time.time() <= 3600
     f.fail.clear()
     assert 100 in {r["id"] for r in eng._device_cache().rows()}
     res = eng.reconcile_device_cache("t1")
-    assert res["changed"] == 1, res
-    assert [d["name"] for d in f.db["devices"].values()].count("SW1") == 1
+    assert res["status"] == "PARTIAL" and res["changed"] == 0, res
+    assert all(d["name"] != "SW1" for d in f.db["devices"].values())
 
 
 def test_reconcile_leaves_deleted_a_scanner_device_without_last_seen():
@@ -610,34 +616,15 @@ def test_global_identities_come_from_the_cache_not_a_listing_per_call():
 
 # ── deletes made by LM leave the cache (no recreate by the reconcile) ───────
 
-def _run(eng):
-    from netbox_sync import _DeviceSyncRun
-    return _DeviceSyncRun(tenant_slug="t1", source_tag="Network Devices",
-                          source_of_truth="external", defaults={})
-
-
 DELETES = {
     "record delete": lambda f, eng: eng.delete_device(100),
     "bulk delete": lambda f, eng: eng.nb.dcim.devices.delete([100]),
-    "replace delete": lambda f, eng: eng._delete_device(_run(eng), {"id": 100}, lambda live: True),
-    "stub merge": lambda f, eng: eng._merge_device_into(
-        eng.nb.dcim.devices.get(101), 100, "SW1", "test"),
-    "dedupe": lambda f, eng: eng.dedupe_devices("t1", apply=True),
-    "staleness": lambda f, eng: eng.staleness_sweep(stale_days=1, delete_days=1),
 }
 
 
 @pytest.mark.parametrize("how", sorted(DELETES))
 def test_a_device_lm_deletes_leaves_the_cache_and_is_not_recreated(how):
     f, eng = _reconcile_world()
-    if how == "dedupe":
-        # A bare copy of SW1 by MAC: dedupe keeps the more complete device.
-        _device(f, 102, "COPY", mac_address="aa:bb:cc:00:00:01")
-    if how == "staleness":
-        # Retired two days ago, seen three days ago: due for deletion.
-        f.db["devices"][100]["status"] = "offline"
-        f.db["devices"][100]["custom_fields"].update(
-            last_seen=_ago(3 * 86400), decommissioned_at=_ago(2 * 86400))
     eng._drop_device_cache()
     eng._all_devices_cached()
     before = set(f.db["devices"])

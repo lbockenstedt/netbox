@@ -111,11 +111,11 @@ The NetBox Spoke integrates Lab Manager with NetBox to maintain the authoritativ
   - **Payload**: `{}`
   - **Response**: `{"status": "SUCCESS", "message": "DHCP synchronization triggered."}`
 - **`NETBOX_SYNC_DEVICES`**
-  - **Purpose**: Firewall → NetBox device discovery sync. The hub relays a tenant's firewall-discovered devices (DHCP leases + ARP table from the OPNsense spoke, attributed to the tenant by prefix containment) for an authoritative replace into NetBox DCIM devices + IP records. Each incoming `{ip, mac, hostname}` is matched to an existing device by a tiered key — **primary IPv4 first, then `custom_fields.mac_address`, then bare hostname only** (a bare-hostname match is refused when the candidate already carries an IP or MAC, so two distinct machines sharing a short name are never merged); missing devices are created (tenant-owned device + `mgmt` interface + IP with `custom_fields.mac_address` + `primary_ip4`). Writing the MAC onto the IP feeds the NetBox→CPPM endpoint sync (keys on `mac_address`) — so static-IP devices the ARP table sees flow to ClearPass. Created devices are tagged `custom_fields.discovered_from = "opnsense"`; when `replace` + a tenant slug are given, tagged devices of that tenant whose primary IP is absent from the incoming set are deleted. Pre-existing devices matched by IP are refreshed (MAC/dns_name) but not tagged/deleted.
+  - **Purpose**: Firewall → NetBox device discovery sync. The hub relays a tenant's firewall-discovered devices (DHCP leases + ARP table from the OPNsense spoke, attributed to the tenant by prefix containment) into NetBox DCIM devices + IP records. Incoming devices are matched by serial, MAC, primary IPv4, then bare hostname; missing devices are created and pre-existing devices may be refreshed. Replace-delete and name reclamation report candidates as pending rather than deleting them.
   - **Payload**: `{"tenant_id", "tenant_slug": "<netbox-tenant-slug>", "tenant_name", "source": "OPNsense", "replace": true, "devices": [{"ip", "mac", "hostname"}, ...], "defaults": {"role": "<slug>", "device_type": "<slug>", "site": "<slug>"}}`
   - **Role guessing**: a record may carry an optional `profile` (`{"sys_descr", "http_title", "http_server", "http_realm", "ssh_banner"}`). When a record has no `role` and the batch default is the generic `discovered`, the role is guessed from the profile and the hostname tokens (`netbox_profile.guess_role`: e.g. `-AP-`→`access-point`, `TOR`/`*SW`→`switch`, `PDU`, `UPS`, `ILO`/`IDRAC`→`bmc`, `PROXMOX`/`PXSVR`→`hypervisor`, `NIMBLE`/`NAS`→`storage`, an OS/web-server banner→`server`, and last a hypervisor guest MAC OUI such as Proxmox `BC:24:11` or VMware `00:50:56`→`virtual-machine`). A matched device still on `discovered` is upgraded the same way, using its NetBox name when the record has no hostname.
   - **Response**: `{"status": "SUCCESS", "pushed": N, "errors": N, "skipped": N, "deleted": N, "devices_total": N, "message": "..."}`
-  - **Errors**: unknown tenant → `{"status": "ERROR", "message": "NetBox tenant '<slug>' not found ..."}`. Missing `discovered_from`/`mac_address` custom fields are tolerated (writes skipped, replace-delete becomes a safe no-op).
+  - **Errors**: unknown tenant → `{"status": "ERROR", "message": "NetBox tenant '<slug>' not found ..."}`. Some custom-field writes remain best-effort and may be logged without incrementing `errors`.
 
 - **`NETBOX_RESERVE_STATIC_HOSTS`**
   - **Purpose**: Marks statically addressed hosts as DHCP reservations
@@ -275,25 +275,52 @@ an older hub that never sends `tenant_group` is unaffected.
     and NetBox's conditional `If-Match` PATCH. Requires NetBox 4.6 or newer
     in the 4.x series and a valid detail ETag; other versions fail closed.
   - **Payload**: `{"device_id": 7, "expected_tenant_id": 1,
-    "target_tenant_id": 2}`. IDs are positive integers; the required expected
-    tenant may be `null` for an unassigned device.
-  - **Response**: `SUCCESS` includes `changed` and `tenant_id`. `ERROR`
+    "target_tenant_id": 2, "mode": "automatic"}`. IDs are positive integers;
+    the required expected tenant may be `null`. Mode is required: `automatic`
+    requires matching auto-ownership provenance; `manual` clears it.
+  - **Response**: `SUCCESS` includes `changed`, `tenant_id` and
+    `lm_auto_tenant_id`. `ERROR`
     includes `code`: `invalid_input`, `read_failed`, `invalid_response`,
-    `unsupported`, `tenant_changed`, `conflict`, `update_failed`, or
+    `unsupported`, `tenant_changed`, `ownership_unknown`, `conflict`, `update_failed`, or
     `outcome_unknown`. Never automatically retry a conflict or unknown outcome.
     Older spokes return `Unknown command`.
   - **Safety**: The caller must authorize the move and independently establish
-    device identity, desired ownership, and manual pin status. Unknown or
-    legacy provenance is not proof of an automatic assignment. The command
-    does not check or maintain a manual pin. An ETag protects only the current
-    NetBox object against concurrent conditional updates: it cannot fence
-    delayed legacy/direct writes, deletes or recreates, or changes in LM
-    ownership. Such writes can restore an old tenant or affect a new owner.
+    device identity and desired ownership. `lm_auto_tenant_id` is `0` for
+    auto-unassigned, a positive current tenant ID for auto-assigned, and null,
+    missing, malformed or mismatched for unknown/manual ownership. The tenant
+    and marker are checked and updated together under the same ETag. Legacy
+    records stay pending. Direct NetBox manual edits bypass LM's marker; manual
+    ownership changes must go through LM. Delayed legacy/direct writes, deletes
+    or recreates and changes in LM ownership are not fenced and can restore
+    stale tenant or marker state.
 - **`NETBOX_GET_DEVICES`** accepts `include_tenant: true` for a fresh,
-  uncached list with each device's actual `tenant_id` and `tenant_slug` (both
+  uncached list with each device's actual `tenant_id`, `tenant_slug` (both
   `null` for an unassigned device). Missing or malformed tenant metadata
   produces `ERROR`; a group filter is not evidence of individual ownership.
+  The `lm_auto_tenant_id` is returned as an integer or null for unknown.
   Older spokes do not supply these fields and must be treated as unknown.
+
+- **`NETBOX_RESOLVE_TENANT`** takes `{"slug": "tenant-slug"}` and reads NetBox
+  fresh; a unique exact match returns `{"status": "SUCCESS", "tenant": {"id":
+  7, "slug": "tenant-slug"}}`. Invalid, missing, ambiguous or failed reads
+  return `ERROR`. Older spokes return `Unknown command`.
+- **`NETBOX_SYNC_NW_DEVICE_OWNED`** accepts the usual NW device, interfaces,
+  tenant slug, defaults and source, plus required non-negative integer
+  `auto_tenant_id`. It runs immediately without the inventory queue. The ID
+  must match the resolved NetBox tenant, or be `0` for unassigned. Only a
+  genuinely new device receives the marker in its create POST. A confirmed
+  create returns `ownership_created: true` and `auto_tenant_id`; a match
+  returns `ownership_created: false` without stamping it. An uncertain create
+  returns `outcome_unknown`: keep pending and do not retry blindly. Older
+  spokes return `Unknown command`.
+- **`NETBOX_SYNC_DEVICES`** returns `PARTIAL` with integer `errors` and
+  `ownership_pending: [device IDs]` for ownership or deletion decisions.
+  Invalid input and counted failures also return `PARTIAL`. Device replace-delete,
+  name reclamation, dedupe, stub merging and device staleness actions are report-only:
+  NetBox documents `If-Match` for PATCH/PUT, not DELETE. VM and IP staleness
+  behavior is unchanged. Legacy best-effort write failures may be logged without
+  being counted. Cached scanner-device recreation also remains pending until
+  current ownership is established. Older and out-of-band writers remain unfenced.
 
 - **`NETBOX_COUNT`**
   - **Purpose**: A tenant's device, prefix and IP-address counts for the hub's

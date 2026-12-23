@@ -72,14 +72,12 @@ def test_staleness_sweep_decommissions_device_unseen_past_stale_days():
 
     res = eng.staleness_sweep(stale_days=7, delete_days=30)
 
-    assert res["status"] == "SUCCESS", res
-    assert res["decommissioned"] == 1
+    assert res["status"] == "PARTIAL", res
+    assert res["ownership_pending"] == [11]
+    assert res["decommissioned"] == 0
     assert res["deleted"] == 0
-    assert dev.status == "offline"
-    assert dev.custom_fields.get("decommissioned_at") not in ("", None)
-    dev.save.assert_called()
-    # Journal entry written (best-effort; create on journal_entries endpoint).
-    eng.nb.extras.journal_entries.create.assert_called()
+    assert dev.status == "active"
+    dev.save.assert_not_called()
 
 
 def test_staleness_sweep_skips_device_with_no_last_seen():
@@ -123,8 +121,20 @@ def test_staleness_sweep_deletes_device_offline_past_delete_days():
 
     res = eng.staleness_sweep(stale_days=7, delete_days=30)
 
-    assert res["deleted"] == 1
-    dev.delete.assert_called_once()
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [21]
+    assert res["deleted"] == 0
+    dev.delete.assert_not_called()
+
+
+def test_staleness_sweep_leaves_even_auto_owned_device_pending():
+    row = _row(21, last_seen=_iso(40), status="offline", decomm=_iso(40))
+    row["tenant"]["id"] = 1
+    row["custom_fields"]["lm_auto_tenant_id"] = 1
+    eng = _engine(device_rows=[row])
+    res = eng.staleness_sweep(stale_days=7, delete_days=30)
+    assert res["status"] == "PARTIAL"
+    assert res["ownership_pending"] == [21]
+    eng.nb.dcim.devices.get.assert_not_called()
 
 
 def test_staleness_sweep_keeps_offline_device_within_delete_window():
@@ -209,9 +219,9 @@ def test_staleness_sweep_revives_device_seen_after_decommission():
 
     res = eng.staleness_sweep(stale_days=7, delete_days=30)
 
-    assert res["revived"] == 1 and res["deleted"] == 0, res
-    assert dev.status == "active"
-    assert dev.custom_fields["decommissioned_at"] is None
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [21]
+    assert res["revived"] == 0 and res["deleted"] == 0, res
+    assert dev.status == "offline"
     dev.delete.assert_not_called()
 
 
@@ -223,5 +233,6 @@ def test_staleness_sweep_still_deletes_device_not_seen_since_decommission():
 
     res = eng.staleness_sweep(stale_days=7, delete_days=30)
 
-    assert res["deleted"] == 1 and res["revived"] == 0, res
-    dev.delete.assert_called_once()
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [22]
+    assert res["deleted"] == 0 and res["revived"] == 0, res
+    dev.delete.assert_not_called()

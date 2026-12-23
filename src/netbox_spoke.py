@@ -667,7 +667,8 @@ class NetboxSpoke(BaseSpoke):
         "NETBOX_UPDATE_PREFIX", "NETBOX_DELETE_PREFIX", "NETBOX_ALLOCATE_IP",
         "NETBOX_RELEASE_IP", "NETBOX_UPDATE_IP", "NETBOX_UPDATE_IP_ADDR",
         "NETBOX_DOC_VM", "NETBOX_SYNC_DHCP", "NETBOX_SYNC_VMS",
-        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_ACCESS_TRACKER",
+        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_NW_DEVICE_OWNED",
+        "NETBOX_SYNC_ACCESS_TRACKER",
         "NETBOX_STALENESS_SWEEP", "NETBOX_PROVISION_CUSTOM_FIELDS",
         "NETBOX_DEDUPE_DEVICES", "NETBOX_AUTORACK_SWEEP", "NETBOX_MERGE_STUB",
         "NETBOX_MIGRATE_TENANT", "NETBOX_SEED_CATALOG",
@@ -679,7 +680,8 @@ class NetboxSpoke(BaseSpoke):
     # Writes the hub/nw/cppm feeders make continuously; they must not flush the
     # list cache (user edits and config changes still do).
     _BACKGROUND_MUTATIONS = frozenset({
-        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_VMS",
+        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_NW_DEVICE_OWNED",
+        "NETBOX_SYNC_VMS",
         "NETBOX_SYNC_DHCP", "NETBOX_SYNC_ACCESS_TRACKER", "NETBOX_STALENESS_SWEEP",
         "NETBOX_AUTORACK_SWEEP", "NETBOX_SYNC_CABLE", "NETBOX_SYNC_LLDP",
         "NETBOX_NORMALIZE_DEVICE_NAMES", "NETBOX_RESERVE_STATIC_HOSTS",
@@ -689,7 +691,8 @@ class NetboxSpoke(BaseSpoke):
     # SYNC_NW_DEVICE is left out: it only stores the device on disk and acks
     # at once (the flush loop writes NetBox), so queueing it behind slow
     # syncs just made the hub give up on it.
-    BACKGROUND_COMMANDS = _BACKGROUND_MUTATIONS - {"NETBOX_SYNC_NW_DEVICE"}
+    BACKGROUND_COMMANDS = _BACKGROUND_MUTATIONS - {
+        "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_NW_DEVICE_OWNED"}
 
     # ── Cert custodian ──────────────────────────────────────────────────────
     def _cert_fernet(self):
@@ -1185,7 +1188,8 @@ class NetboxSpoke(BaseSpoke):
             try:
                 return await self._run_sync(
                     self.engine.set_device_tenant, data.get("device_id"),
-                    data["expected_tenant_id"], data.get("target_tenant_id"))
+                    data["expected_tenant_id"], data.get("target_tenant_id"),
+                    data.get("mode"))
             finally:
                 self._list_invalidate()
 
@@ -1446,6 +1450,9 @@ class NetboxSpoke(BaseSpoke):
         if normalized == "NETBOX_GET_TENANTS":
             return await self._run_picklist("GET_TENANTS", self.engine.get_tenants)
 
+        if normalized == "NETBOX_RESOLVE_TENANT":
+            return await self._run_sync(self.engine.resolve_tenant_slug, data.get("slug"))
+
         # Tenant group picklist (cached).
         if normalized == "NETBOX_GET_TENANT_GROUPS":
             return await self._run_picklist("GET_TENANT_GROUPS",
@@ -1531,6 +1538,17 @@ class NetboxSpoke(BaseSpoke):
                 dry_run=bool(data.get("dry_run")),
                 online=data.get("online") or None)
 
+        if normalized == "NETBOX_SYNC_NW_DEVICE_OWNED":
+            auto_tenant_id = data.get("auto_tenant_id")
+            if type(auto_tenant_id) is not int or auto_tenant_id < 0:
+                return {"status": "ERROR", "code": "invalid_input",
+                        "message": "auto_tenant_id must be a non-negative integer"}
+            return await self._run_sync(
+                self.engine.sync_nw_device, device=data.get("device", {}),
+                interfaces=data.get("interfaces", []), tenant_slug=data.get("tenant_slug", ""),
+                defaults=data.get("defaults", {}), source=data.get("source", "Network Devices"),
+                auto_tenant_id=auto_tenant_id)
+
         # Single polled network device sync.
         if normalized == "NETBOX_SYNC_NW_DEVICE":
             # Network Devices POLL NOW inventory sync. The hub relays a single
@@ -1595,6 +1613,10 @@ class NetboxSpoke(BaseSpoke):
             if isinstance(res, dict):
                 res["dedupe_merged"] = dd.get("merged", 0)
                 res["errors"] = int(res.get("errors") or 0) + int(dd.get("errors") or 0)
+                res["ownership_pending"] = sorted(set(res.get("ownership_pending") or [])
+                                                  | set(dd.get("ownership_pending") or []))
+                if dd.get("status") != "SUCCESS" and res.get("status") == "SUCCESS":
+                    res["status"] = "PARTIAL"
                 res["message"] = f"{res.get('message') or 'sweep complete'}; dedupe: {dd.get('message')}"
             return res
 

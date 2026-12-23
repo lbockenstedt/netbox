@@ -272,6 +272,10 @@ class DcimMixin:
                         row.update(tenant_id=owner["id"], tenant_slug=owner["slug"])
                     else:
                         raise ValueError("invalid device tenant metadata")
+                    fields = d.get("custom_fields")
+                    marker = fields.get("lm_auto_tenant_id") if isinstance(fields, dict) else None
+                    row["lm_auto_tenant_id"] = (
+                        marker if type(marker) is int and marker >= 0 else None)
                 devices.append(row)
             # All devices.
             return {"status": "SUCCESS", "devices": devices}
@@ -280,7 +284,7 @@ class DcimMixin:
             return {"status": "ERROR", "message": str(e)}
 
     def set_device_tenant(self, device_id: Any, expected_tenant_id: Any,
-                          target_tenant_id: Any) -> Dict[str, Any]:
+                          target_tenant_id: Any, mode: Any = None) -> Dict[str, Any]:
         """Compare and set a device tenant using NetBox's conditional detail PATCH."""
         def error(code, message):
             return {"status": "ERROR", "code": code, "message": message}
@@ -288,8 +292,9 @@ class DcimMixin:
         if (type(device_id) is not int or device_id <= 0
                 or (expected_tenant_id is not None
                     and (type(expected_tenant_id) is not int or expected_tenant_id <= 0))
-                or type(target_tenant_id) is not int or target_tenant_id <= 0):
-            return error("invalid_input", "device and tenant IDs must be positive integers")
+                or type(target_tenant_id) is not int or target_tenant_id <= 0
+                or mode not in ("automatic", "manual")):
+            return error("invalid_input", "valid device and tenant IDs and an explicit mode are required")
         path = f"/api/dcim/devices/{device_id}/"
         try:
             response = self._api_detail_request("GET", path)
@@ -318,13 +323,25 @@ class DcimMixin:
             return error("invalid_response", "NetBox returned invalid tenant data")
         if current != expected_tenant_id:
             return error("tenant_changed", "device tenant differs from the expected tenant")
-        if current == target_tenant_id:
-            return {"status": "SUCCESS", "changed": False, "tenant_id": current}
+        fields = device.get("custom_fields")
+        if not isinstance(fields, dict) or "lm_auto_tenant_id" not in fields:
+            return error("unsupported", "device ownership provenance field is unavailable")
+        marker = fields["lm_auto_tenant_id"]
+        expected_marker = current if current is not None else 0
+        if mode == "automatic" and (type(marker) is not int or marker != expected_marker):
+            return error("ownership_unknown", "device automatic ownership is unknown or pinned")
+        target_marker = target_tenant_id if mode == "automatic" else None
+        if current == target_tenant_id and marker == target_marker and (
+                target_marker is None or type(marker) is int):
+            return {"status": "SUCCESS", "changed": False, "tenant_id": current,
+                    "lm_auto_tenant_id": target_marker}
         # A failed or timed-out PATCH can still have changed NetBox.
         try:
             try:
                 response = self._api_detail_request(
-                    "PATCH", path, headers={"If-Match": etag}, json={"tenant": target_tenant_id})
+                    "PATCH", path, headers={"If-Match": etag},
+                    json={"tenant": target_tenant_id,
+                          "custom_fields": {"lm_auto_tenant_id": target_marker}})
             except requests.RequestException:
                 return error("outcome_unknown", "NetBox update outcome is unknown")
         finally:
@@ -346,12 +363,19 @@ class DcimMixin:
         except ValueError:
             return error("outcome_unknown", "NetBox update response was invalid")
         tenant = updated.get("tenant") if isinstance(updated, dict) else None
+        updated_fields = updated.get("custom_fields") if isinstance(updated, dict) else None
         if (not isinstance(updated, dict) or type(updated.get("id")) is not int
                 or updated["id"] != device_id
                 or not isinstance(tenant, dict) or tenant.get("id") != target_tenant_id
-                or type(tenant.get("id")) is not int):
+                or type(tenant.get("id")) is not int
+                or not isinstance(updated_fields, dict)
+                or "lm_auto_tenant_id" not in updated_fields
+                or updated_fields["lm_auto_tenant_id"] != target_marker
+                or (target_marker is not None
+                    and type(updated_fields["lm_auto_tenant_id"]) is not int)):
             return error("outcome_unknown", "NetBox update response was invalid")
-        return {"status": "SUCCESS", "changed": True, "tenant_id": target_tenant_id}
+        return {"status": "SUCCESS", "changed": True, "tenant_id": target_tenant_id,
+                "lm_auto_tenant_id": target_marker}
 
     def count_tenant_objects(self, tenant: Optional[str] = None,
                              tenant_group: Optional[str] = None) -> Dict[str, Any]:
@@ -814,10 +838,7 @@ class DcimMixin:
                     # Rebuild the record from its listed row; set the MAC if it has none.
                     rec = self._hydrate_record(self._full_device_row(row), self.nb.dcim.devices)
                     if rec and macs and not (rec.custom_fields or {}).get("mac_address"):
-                        cf = dict(rec.custom_fields or {})
-                        cf["mac_address"] = macs[0]
-                        rec.custom_fields = cf
-                        rec.save()
+                        self._save_cf_delta(rec, {"mac_address": macs[0]})
                     # Matched by MAC/IP onto a device still named DEVICE-<mac>
                     # or a bare IP: the LLDP system name is the real hostname.
                     if rec and name and self._adopt_real_name(
@@ -861,8 +882,8 @@ class DcimMixin:
                 try:
                     # Create, tag as LLDP-discovered and journal it.
                     rec = self.nb.dcim.devices.create(**ck)
-                    rec.custom_fields = {"discovered_from": "LLDP", **({"mac_address": macs[0]} if macs else {})}
-                    rec.save()
+                    self._save_cf_delta(
+                        rec, {"discovered_from": "LLDP", **({"mac_address": macs[0]} if macs else {})})
                     self._journal("dcim.device", rec.id, "lldp", note=f"created from LLDP neighbour {name}")
                     counters["created"] += 1
 
@@ -2472,6 +2493,24 @@ class DcimMixin:
 
                         # Existing device: update each field that differs.
                         if existing:
+                            if "tenant" in payload:
+                                old_tenant = getattr(existing, "tenant", None)
+                                if isinstance(old_tenant, dict):
+                                    old_tenant = old_tenant.get("id")
+                                else:
+                                    old_tenant = getattr(old_tenant, "id", old_tenant)
+                                if old_tenant != tenant.id:
+                                    result = self.set_device_tenant(
+                                        existing.id, old_tenant, tenant.id, "manual")
+                                    if result.get("status") != "SUCCESS":
+                                        errors.append({
+                                            "sheet": entry.get("sheet"), "rack": rack_name,
+                                            "name": dname, "message":
+                                            f"tenant move {result.get('code', 'error')}: "
+                                            f"{result.get('message', 'failed')}"})
+                                        skipped_devices += 1
+                                        continue
+                                payload.pop("tenant")
                             changed = False
                             for k, v in payload.items():
                                 # Site never changes; device type is handled below.

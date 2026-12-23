@@ -44,6 +44,7 @@ CUSTOM_FIELDS_SPEC = [
     ("proxmox_labels", "text", "Proxmox labels", "virtualization.virtualmachine"),
     # Firewall → IPAM device discovery sync (dcim.device)
     ("discovered_from", "text", "Discovered from", "dcim.device"),
+    ("lm_auto_tenant_id", "integer", "LM automatic tenant id", "dcim.device"),
     # Free-form discovery attributes a feeder can attach to a device via the
     # per-record ``custom_fields`` map on NETBOX_SYNC_DEVICES (only names
     # provisioned here are written — see SyncMixin._device_cf_whitelist). Seeded

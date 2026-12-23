@@ -25,12 +25,13 @@ class _Obj:
     """A minimal stand-in for a pynetbox record: settable custom_fields, save,
     delete, and an arbitrary .id / .interfaces / .primary_ip4."""
 
-    def __init__(self, id=1, custom_fields=None, name=None, address=None):
+    def __init__(self, id=1, custom_fields=None, name=None, address=None, tenant=None):
         self.id = id
         self.name = name
         self.custom_fields = dict(custom_fields or {})
         self.primary_ip4 = None
         self.address = address  # the primary IP a live read shows
+        self.tenant = tenant
         self.interfaces = MagicMock()
         self.interfaces.create.return_value = _Iface(id=100)
         self.save = MagicMock()
@@ -39,6 +40,7 @@ class _Obj:
     def __iter__(self):
         """``dict(record)``: the row a live read returns."""
         yield from {"id": self.id, "name": self.name, "custom_fields": self.custom_fields,
+                    "tenant": self.tenant,
                     "primary_ip4": {"address": self.address} if self.address else None}.items()
 
 
@@ -296,17 +298,47 @@ def test_sync_devices_replace_deletes_owned_absent_tenant_scoped():
     ]
     eng = _engine_with(existing_rows=rows, tenant_obj=_Obj(id=1))
     # The absent device's IP 10.0.0.6 → device 22 fetched + deleted.
-    dev22 = _Obj(id=22, custom_fields={"discovered_from": "opnsense"}, address="10.0.0.6/24")
-    eng.nb.dcim.devices.get.return_value = dev22
+    dev22 = _Obj(id=22, custom_fields={"discovered_from": "opnsense", "lm_auto_tenant_id": 1},
+                 address="10.0.0.6/24", tenant={"id": 1})
+    dev11 = _Obj(id=11, custom_fields={"discovered_from": "opnsense"}, address="10.0.0.5/24")
+    eng.nb.dcim.devices.get.side_effect = lambda id: {11: dev11, 22: dev22}.get(id)
     eng.nb.ipam.ip_addresses.get.return_value = _Obj(id=111, custom_fields={})
 
     res = eng.sync_devices(
         devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff", "hostname": "ws-05"}],
         tenant_slug="lrb", replace=True, defaults={})
 
-    assert res["status"] == "SUCCESS"
-    assert res["deleted"] == 1
-    dev22.delete.assert_called()
+    assert res["status"] == "PARTIAL"
+    assert res["ownership_pending"] == [22]
+    assert res["deleted"] == 0
+    dev22.delete.assert_not_called()
+
+
+def test_replace_does_not_delete_when_input_or_upsert_is_incomplete():
+    rows = [{"id": 22, "primary_ip4": {"id": 222, "address": "10.0.0.6/24"},
+             "custom_fields": {"discovered_from": "opnsense"}}]
+    eng = _engine_with(existing_rows=rows, tenant_obj=_Obj(id=1))
+    eng._delete_vanished_owned_devices = MagicMock()
+    eng._sync_one_device = MagicMock(side_effect=RuntimeError("upsert failed"))
+    result = eng.sync_devices(
+        devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff"}],
+        tenant_slug="lrb", replace=True)
+    assert result["errors"] == 1
+    eng._delete_vanished_owned_devices.assert_not_called()
+    eng._sync_one_device.reset_mock()
+    eng.sync_devices(devices=[], tenant_slug="lrb", replace=True)
+    eng._delete_vanished_owned_devices.assert_not_called()
+
+
+def test_invalid_input_is_partial_and_prevents_replacement():
+    eng = _engine_with(existing_rows=[], tenant_obj=_Obj(id=1))
+    eng._delete_vanished_owned_devices = MagicMock()
+    result = eng.sync_devices(
+        devices=[{"ip": "10.0.0.5"}, None, {}], tenant_slug="lrb", replace=True)
+    assert result["status"] == "PARTIAL"
+    assert result["skipped"] == 2
+    assert result["errors"] >= 1
+    eng._delete_vanished_owned_devices.assert_not_called()
 
 
 def test_sync_devices_no_delete_when_unscoped():
@@ -368,8 +400,8 @@ def test_sync_devices_owned_name_collision_deletes_stale_then_creates():
            "primary_ip4": {"id": 901, "address": "10.0.0.9/24"},
            "custom_fields": {"discovered_from": "opnsense"}}
     eng = _engine_with(existing_rows=[row], tenant_obj=_Obj(id=1))
-    stale = _Obj(id=77, custom_fields={"discovered_from": "opnsense"},
-                 name="device-aabbccddeeff", address="10.0.0.9/24")
+    stale = _Obj(id=77, custom_fields={"discovered_from": "opnsense", "lm_auto_tenant_id": 1},
+                 name="device-aabbccddeeff", address="10.0.0.9/24", tenant={"id": 1})
     new_dev = _Obj(id=42)
     eng.nb.dcim.devices.get.return_value = stale      # the by-name stale fetch
     eng.nb.dcim.devices.create.return_value = new_dev
@@ -379,18 +411,29 @@ def test_sync_devices_owned_name_collision_deletes_stale_then_creates():
         devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff", "hostname": ""}],
         tenant_slug="lrb", replace=False, defaults={})
 
-    assert res["status"] == "SUCCESS", res
-    assert res["pushed"] == 1
-    assert res["errors"] == 0
-    # The stale owned device was deleted, then a fresh one created with the
-    # same name (now freed) + the new IP — no 400.
-    stale.delete.assert_called_once()
-    ck = eng.nb.dcim.devices.create.call_args.kwargs
-    assert ck["name"] == "DEVICE-AABBCCDDEEFF"
-    assert ck["tenant"] == 1
-    # New IP created against the new device.
-    ik = eng.nb.ipam.ip_addresses.create.call_args.kwargs
-    assert ik["address"] == "10.0.0.5/32"
+    assert res["status"] == "PARTIAL", res
+    assert res["ownership_pending"] == [77]
+    stale.delete.assert_not_called()
+    eng.nb.dcim.devices.create.assert_not_called()
+
+
+def test_sync_devices_name_reclaim_leaves_unknown_ownership_pending():
+    row = {"id": 77, "name": "device-aabbccddeeff",
+           "primary_ip4": {"id": 901, "address": "10.0.0.9/24"},
+           "custom_fields": {"discovered_from": "opnsense"}}
+    eng = _engine_with(existing_rows=[row], tenant_obj=_Obj(id=1))
+    stale = _Obj(id=77, custom_fields={"discovered_from": "opnsense"},
+                 name="device-aabbccddeeff", address="10.0.0.9/24", tenant={"id": 1})
+    eng.nb.dcim.devices.get.return_value = stale
+
+    res = eng.sync_devices(
+        devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff"}],
+        tenant_slug="lrb")
+
+    assert res["status"] == "PARTIAL"
+    assert res["ownership_pending"] == [77]
+    stale.delete.assert_not_called()
+    eng.nb.dcim.devices.create.assert_not_called()
 
 
 def test_sync_devices_unowned_name_collision_uniquifies_does_not_clobber():
@@ -428,8 +471,8 @@ def test_sync_devices_no_ip_owned_device_indexed_by_name():
     row = {"id": 99, "name": "device-aabbccddeeff",
            "primary_ip4": None, "custom_fields": {"discovered_from": "opnsense"}}
     eng = _engine_with(existing_rows=[row], tenant_obj=_Obj(id=1))
-    stale = _Obj(id=99, custom_fields={"discovered_from": "opnsense"},
-                 name="device-aabbccddeeff")
+    stale = _Obj(id=99, custom_fields={"discovered_from": "opnsense", "lm_auto_tenant_id": 1},
+                 name="device-aabbccddeeff", tenant={"id": 1})
     eng.nb.dcim.devices.get.return_value = stale
     eng.nb.dcim.devices.create.return_value = _Obj(id=42)
     eng.nb.ipam.ip_addresses.create.return_value = _Obj(id=555)
@@ -438,9 +481,9 @@ def test_sync_devices_no_ip_owned_device_indexed_by_name():
         devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff", "hostname": ""}],
         tenant_slug="lrb", replace=False, defaults={})
 
-    assert res["status"] == "SUCCESS", res
-    assert res["errors"] == 0
-    stale.delete.assert_called_once()  # the no-IP stale owned device was freed
+    assert res["status"] == "PARTIAL", res
+    assert res["ownership_pending"] == [99]
+    stale.delete.assert_not_called()
 
 
 # ── intra-batch duplicate hostnames (the real 182-error root cause) ─────────
@@ -707,28 +750,28 @@ def test_sync_devices_nw_replace_delete_skips_opnsense_owned():
          "custom_fields": {"discovered_from": "Network Devices"}},  # nw's
     ]
     eng = _engine_with(existing_rows=rows, tenant_obj=_Obj(id=1))
-    dev22 = _Obj(id=22, custom_fields={"discovered_from": "Network Devices"},
-                 address="10.0.0.6/24")
-    eng.nb.dcim.devices.get.return_value = dev22   # the nw-owned absent fetch
+    dev22 = _Obj(id=22, custom_fields={"discovered_from": "Network Devices", "lm_auto_tenant_id": 1},
+                 address="10.0.0.6/24", tenant={"id": 1})
+    dev11 = _Obj(id=11, custom_fields={"discovered_from": "opnsense"}, address="10.0.0.5/24")
+    eng.nb.dcim.devices.get.side_effect = lambda id: {11: dev11, 22: dev22}.get(id)
     eng.nb.ipam.ip_addresses.get.return_value = _Obj(id=222, custom_fields={})
 
     res = eng.sync_devices(
         devices=[{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:01", "hostname": "ws-05"}],
         tenant_slug="lrb", replace=True, defaults={}, source="Network Devices")
 
-    assert res["status"] == "SUCCESS", res
-    assert res["deleted"] == 1           # the nw-owned device 22 (10.0.0.6) gone
-    dev22.delete.assert_called_once()
+    assert res["status"] == "PARTIAL", res
+    assert res["ownership_pending"] == [22]
+    assert res["deleted"] == 0
+    dev22.delete.assert_not_called()
     # The firewall-owned device 11 (10.0.0.5, opnsense) is present in the
     # incoming set so it's refreshed, NOT deleted. devices.get is fetched for:
-    # the replace-delete of 22, then ONCE for 11 (these mock rows have no
+    # preflight and delete checks for 22, then ONCE for 11 (these mock rows have no
     # ``url`` so they can't be hydrated) — that one live Record serves both
     # the mac_address cf stamp and the last_seen stamp (B3: it used to be
     # fetched once per write). The only DELETE is on dev22; device 11 is only
     # ever fetched, never deleted.
-    assert eng.nb.dcim.devices.get.call_count == 2
-    # No second delete call — device 11 was not reaped.
-    assert dev22.delete.call_count == 1
+    assert dev22.delete.call_count == 0
 
 
 # ── multi-property dedup: IP OR MAC OR bare-hostname → same machine ─────────
@@ -857,11 +900,12 @@ def test_sync_devices_mac_only_record_matches_existing_by_mac_no_duplicate():
     assert ipobj.custom_fields.get("mac_address") == "aa:bb:cc:dd:ee:ff"
 
 
-def test_sync_devices_mac_in_other_tenant_adopted_not_duplicated():
+def test_sync_devices_mac_in_other_tenant_is_pending_not_duplicated():
     # MAC is a GLOBAL identity: tenant LRB pushes a MAC-only record whose device
     # already exists under tenant RA. The tenant-scoped listing is empty, but
     # the global MAC index finds RA's row -> no second device-<mac> is created.
     other = {"id": 810, "name": "device-2cbcbb1ce1bc",
+             "tenant": {"id": 2, "slug": "ra"},
              "primary_ip4": {"id": 902, "address": "172.16.0.3/16"},
              "custom_fields": {"discovered_from": "Network Devices",
                                "mac_address": "2c:bc:bb:1c:e1:bc"}}
@@ -879,7 +923,7 @@ def test_sync_devices_mac_in_other_tenant_adopted_not_duplicated():
         devices=[{"ip": "", "mac": "2C-BC-BB-1C-E1-BC", "hostname": ""}],
         tenant_slug="lrb", replace=False, defaults={})
 
-    assert res["status"] == "SUCCESS", res
+    assert res["status"] == "PARTIAL" and res["ownership_pending"] == [810], res
     eng.nb.dcim.devices.create.assert_not_called()
 
 
@@ -951,7 +995,7 @@ def test_sync_devices_truly_empty_record_is_skipped():
     res = eng.sync_devices(
         devices=[{"ip": "", "mac": "", "hostname": ""}],
         tenant_slug="lrb", replace=False, defaults={})
-    assert res["status"] == "SUCCESS", res
+    assert res["status"] == "PARTIAL", res
     assert res["pushed"] == 0
     assert res["skipped"] == 1
     eng.nb.dcim.devices.create.assert_not_called()
