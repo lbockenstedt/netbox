@@ -312,7 +312,8 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         return resp.json()
 
     def _api_get_all(self, path: str, params: dict = None,
-                     max_pages: int = 200, meta: dict = None) -> list:
+                     max_pages: int = 200, meta: dict = None,
+                     strict: bool = False) -> list:
         """Paginated GET that follows NetBox ``next`` links until exhausted.
 
         Used by ``find_available_prefixes`` which needs the *complete* set of
@@ -320,7 +321,8 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         ``limit`` and silently truncates). ``max_pages`` is a runaway guard.
         The first request carries ``params``; subsequent requests hit the
         absolute ``next`` URL NetBox returns (which already encodes the
-        offset), so params are not re-sent."""
+        offset), so params are not re-sent. Strict mode rejects incomplete or
+        inconsistent pages before callers use the result for cleanup."""
         # Copy params so the caller's dict is not modified; default to 500 rows per page.
         params = dict(params or {})
         params.setdefault("limit", 500)
@@ -331,6 +333,8 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         # Fetch at most max_pages pages to avoid an endless loop on a bad "next" link.
         sem = _netbox_bulk_sem if path in _BULK_PATHS else _netbox_http_sem
         parsed_base = urllib.parse.urlsplit(self.url)
+        expected_count = None
+        seen_ids = set()
         for _ in range(max_pages):
             with _background_turn(), sem:
                 # Later pages: follow NetBox's absolute "next" URL (already includes offset).
@@ -350,6 +354,21 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
                 raise Exception(f"{resp.status_code} {resp.reason} from {path}")
             # Collect this page's rows and find the next page link.
             data = resp.json()
+            if strict:
+                if (not isinstance(data, dict) or type(data.get("count")) is not int
+                        or data["count"] < 0 or not isinstance(data.get("results"), list)
+                        or "next" not in data
+                        or (data["next"] is not None
+                            and (not isinstance(data["next"], str) or not data["next"]))):
+                    raise ValueError("Malformed paginated listing")
+                if expected_count is not None and expected_count != data["count"]:
+                    raise ValueError("Paginated listing count changed")
+                expected_count = data["count"]
+                for row in data["results"]:
+                    if (not isinstance(row, dict) or type(row.get("id")) is not int
+                            or row["id"] <= 0 or row["id"] in seen_ids):
+                        raise ValueError("Invalid or duplicate paginated listing row")
+                    seen_ids.add(row["id"])
             results.extend(data.get("results", []))
             next_url = data.get("next")
             # No next link: all pages read.
@@ -358,5 +377,7 @@ class NetboxEngine(DcimMixin, IpamMixin, VmSyncMixin, ChangelogMixin, SyncMixin,
         # Report whether a next page was still pending (truncated read).
         if meta is not None:
             meta["more"] = bool(next_url)
+        if strict and (next_url or expected_count != len(results)):
+            raise ValueError("Incomplete paginated listing")
         # Every row from every page.
         return results

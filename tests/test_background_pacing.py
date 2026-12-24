@@ -73,12 +73,14 @@ def test_only_background_commands_run_paced():
     sp = spoke_mod.NetboxSpoke.__new__(spoke_mod.NetboxSpoke)
     sp._picklist_cache = {}
     sp.engine = type("Engine", (), {"sync_devices": staticmethod(paced),
+                                    "sync_nw_devices_protected": staticmethod(paced),
                                     "get_tenants": staticmethod(paced)})()
 
     async def run():
         sync = await sp._handle_command("NETBOX_SYNC_DEVICES", {"devices": []})
+        protected = await sp._handle_command("NETBOX_SYNC_DEVICES_PROTECTED", {"devices": []})
         read = await sp._handle_command("NETBOX_GET_TENANTS", {})
-        assert (sync["paced"], read["paced"]) == (True, False)
+        assert (sync["paced"], protected["paced"], read["paced"]) == (True, True, False)
     asyncio.run(run())
 
 

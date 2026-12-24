@@ -1473,11 +1473,47 @@ class SyncMixin:
     # NetBox state for 20k batches.
     # ══════════════════════════════════════════════════════════════════════
 
+    def sync_nw_devices_protected(self, devices, tenant_slug, protected_cidrs, defaults=None):
+        """Sync a complete NW feed without deleting devices in protected ranges."""
+        try:
+            if not isinstance(tenant_slug, str) or not tenant_slug.strip():
+                raise ValueError("a NetBox tenant is required")
+            if not isinstance(devices, list) or not devices:
+                raise ValueError("a non-empty NW device feed is required")
+            if not isinstance(protected_cidrs, list):
+                raise ValueError("protected_cidrs must be a list")
+            if any(not isinstance(cidr, str) for cidr in protected_cidrs):
+                raise ValueError("protected ranges must be CIDR strings")
+            if defaults is not None and not isinstance(defaults, dict):
+                raise ValueError("defaults must be an object")
+            networks = [ipaddress.ip_network(cidr, strict=True) for cidr in protected_cidrs]
+            for device in devices:
+                if not isinstance(device, dict) or not isinstance(device.get("ip"), str):
+                    raise ValueError("every NW sighting needs an IPv4 address")
+                address = ipaddress.ip_interface(device["ip"]).ip
+                if address.version != 4:
+                    raise ValueError("every NW sighting needs an IPv4 address")
+                if any(address in network for network in networks):
+                    raise ValueError("NW feed contains a protected address")
+        except (TypeError, ValueError) as exc:
+            return {"status": "ERROR", "message": str(exc), "pushed": 0,
+                    "errors": 1, "skipped": 0, "deleted": 0}
+        result = self.sync_devices(devices, tenant_slug=tenant_slug.strip(), replace=True,
+                                   defaults=defaults, source="Network Devices",
+                                   protected_networks=networks)
+        if result.get("errors") or result.get("skipped"):
+            result["status"] = "ERROR"
+        if result.get("skipped"):
+            result["message"] = (f"{result.get('message') or 'Sync incomplete'}; "
+                                 "stale-record cleanup deferred.")
+        return result
+
     def sync_devices(self, devices: list, tenant_slug: str = "",
                      replace: bool = False,
                      defaults: Optional[Dict[str, Any]] = None,
                      source: str = "opnsense",
-                     source_of_truth: str = "external") -> Dict[str, Any]:
+                     source_of_truth: str = "external",
+                     protected_networks=None) -> Dict[str, Any]:
         """Push a tenant's discovery-source device set into NetBox DCIM.
 
         Source = a discovery feed relayed by the hub (OPNsense DHCP leases +
@@ -1577,8 +1613,8 @@ class SyncMixin:
             self._index_found_rows(run, run.looked_up_rows)
 
             # replace=True and tenant-scoped: remove owned devices missing from the feed.
-            if replace and tenant_slug:
-                self._delete_vanished_owned_devices(run, incoming)
+            if replace and tenant_slug and protected_networks is None:
+                self._delete_vanished_owned_devices(run, incoming, protected_networks)
 
             # Batch-read primary IPs we may touch, then resolve the refs a create needs.
             self._prefetch_primary_ips(run, incoming)
@@ -1593,6 +1629,10 @@ class SyncMixin:
                     # response hook), so the next sync creates it again.
                     self._note_upsert_failure(run, key, e)
             self._flush_cf_stamps(run)
+
+            if (replace and tenant_slug and protected_networks is not None
+                    and not run.errors and not run.skipped):
+                self._delete_vanished_owned_devices(run, incoming, protected_networks)
 
             # Build the summary result for the whole batch.
             return self._sync_devices_result(run, len(incoming))
@@ -1909,7 +1949,8 @@ class SyncMixin:
 
     # ── step 3: replace-delete ───────────────────────────────────────────────
 
-    def _delete_vanished_owned_devices(self, run: "_DeviceSyncRun", incoming: dict) -> None:
+    def _delete_vanished_owned_devices(self, run: "_DeviceSyncRun", incoming: dict,
+                                       protected_networks=None) -> None:
         """``replace=True`` (tenant-scoped only — the caller checks): delete
         devices THIS source created (``owned_ips``) whose primary IP is absent
         from the incoming set. Human / other-source devices are never touched.
@@ -1917,24 +1958,95 @@ class SyncMixin:
         (offline after stale_days, deleted delete_days later): one feed cycle
         missing it is not proof it is gone. A failed delete is counted as an
         error, not raised."""
+        # A protected cleanup must establish every candidate's associated IPs
+        # before deleting anything: a secondary IP can be in an excluded range.
+        candidates = run.owned_ips - set(incoming.keys())
+        safe_ids = None
+        if protected_networks is not None:
+            eligible = {ip: run.by_ip[ip] for ip in candidates if ip in run.by_ip
+                        and run.by_ip[ip].get("id") not in run.refreshed_ids
+                        and not (run.by_ip[ip].get("custom_fields") or {}).get("last_seen")
+                        and not any(ipaddress.ip_address(ip) in net for net in protected_networks)}
+            safe_ids = self._protected_cleanup_ids(run, eligible, protected_networks)
         # Owned IPs not present in the incoming feed are the stale ones.
-        for ip_str in list(run.owned_ips - set(incoming.keys())):
+        for ip_str in list(candidates):
             # Find the device row for that IP; skip if it is no longer indexed.
             row = run.by_ip.get(ip_str)
             if not row or (row.get("custom_fields") or {}).get("last_seen"):
+                continue
+            if safe_ids is not None and row.get("id") not in safe_ids:
                 continue
             # Delete it (if NetBox agrees it is still ours, without last_seen
             # and on that IP); a failure is recorded as an error.
             def still_ok(live, ip_str=ip_str):
                 """NetBox still shows it ours, unswept and on that IP."""
                 cf = live.get("custom_fields") or {}
-                return run.owns(cf) and not cf.get("last_seen") and _primary_addr(live) == ip_str
+                owner = (live.get("tenant") or {}).get("id")
+                return (run.owns(cf) and not cf.get("last_seen") and _primary_addr(live) == ip_str
+                        and (safe_ids is None or owner == getattr(run.tenant, "id", None)))
             try:
                 if self._delete_device(run, row, still_ok):
                     run.deleted += 1
             except Exception as e:
                 run.note_error(f"delete {ip_str}: {e}")
                 logger.debug("sync_devices: delete stale %s failed: %s", ip_str, e)
+
+    def _protected_cleanup_ids(self, run, candidates, protected_networks):
+        """Return candidates with a complete, unprotected device-IP listing."""
+        by_id = {row["id"]: ip for ip, row in candidates.items()
+                 if type(row.get("id")) is int and row["id"] > 0}
+        if len(by_id) != len(candidates):
+            raise ValueError("device identity could not be verified; cleanup deferred")
+        addresses = {device_id: set() for device_id in by_id}
+        ids = list(by_id)
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            meta = {}
+            rows = self._api_get_all("/api/ipam/ip-addresses/",
+                                     {"device_id": batch, "limit": 500}, meta=meta,
+                                     strict=True)
+            if meta.get("more") is not False:
+                raise ValueError("device IP listing was truncated; cleanup deferred")
+            for row in rows:
+                device_id = ((row.get("assigned_object") or {}).get("device") or {}).get("id")
+                if type(device_id) is not int or device_id not in addresses or device_id not in batch:
+                    raise ValueError("device IP listing could not be verified; cleanup deferred")
+                addresses[device_id].add(ipaddress.ip_interface(row["address"]).ip)
+        safe = set()
+        incomplete = False
+        for device_id, primary in by_id.items():
+            ips = addresses[device_id]
+            if ipaddress.ip_address(primary) not in ips:
+                incomplete = True
+                run.note_error(f"device {device_id} has an incomplete IP listing; cleanup deferred")
+            elif not any(ip in net for ip in ips for net in protected_networks):
+                safe.add(device_id)
+        if incomplete:
+            return set()
+        # FHRP addresses belong to a group, not the device's interface IP list.
+        ids = sorted(safe)
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            meta = {}
+            assignments = self._api_get_all(
+                "/api/ipam/fhrp-group-assignments/",
+                {"device_id": batch, "limit": 500}, meta=meta, strict=True)
+            if meta.get("more") is not False:
+                raise ValueError("FHRP assignment listing was truncated; cleanup deferred")
+            for assignment in assignments:
+                interface = assignment.get("interface")
+                device = interface.get("device") if isinstance(interface, dict) else None
+                device_id = device.get("id") if isinstance(device, dict) else None
+                if (assignment.get("interface_type") != "dcim.interface"
+                        or not isinstance(interface, dict)
+                        or type(interface.get("id")) is not int
+                        or interface["id"] <= 0
+                        or interface.get("id") != assignment.get("interface_id")
+                        or type(device_id) is not int
+                        or device_id not in batch):
+                    raise ValueError("FHRP assignment could not be verified; cleanup deferred")
+                safe.discard(device_id)
+        return safe
 
     # ── step 4: what a CREATE needs ──────────────────────────────────────────
 

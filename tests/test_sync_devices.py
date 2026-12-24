@@ -309,6 +309,221 @@ def test_sync_devices_replace_deletes_owned_absent_tenant_scoped():
     dev22.delete.assert_called()
 
 
+def test_protected_nw_cleanup_preserves_primary_secondary_and_moved_devices():
+    rows = [
+        {"id": 11, "primary_ip4": {"address": "10.0.0.1/24"},
+         "custom_fields": {"discovered_from": "Network Devices"}},
+        {"id": 22, "primary_ip4": {"address": "10.1.0.1/24"},
+         "custom_fields": {"discovered_from": "Network Devices"}},
+        {"id": 33, "primary_ip4": {"address": "10.2.0.1/24"},
+         "custom_fields": {"discovered_from": "Network Devices"}},
+        {"id": 44, "primary_ip4": {"address": "10.3.0.1/24"},
+         "custom_fields": {"discovered_from": "Network Devices"}},
+        {"id": 55, "primary_ip4": {"address": "10.4.0.1/24"},
+         "custom_fields": {"discovered_from": "Network Devices"}},
+    ]
+    eng = _engine_with(rows, tenant_obj=_Obj(id=1))
+    live = {}
+    for row in rows:
+        obj = _Obj(id=row["id"], custom_fields=row["custom_fields"],
+                   address=row["primary_ip4"]["address"])
+        live[row["id"]] = obj
+    eng.nb.dcim.devices.get.side_effect = lambda device_id: live[device_id]
+    original_list = eng._api_get_all.side_effect
+
+    def listing(path, params=None, meta=None, strict=False):
+        if path == "/api/ipam/ip-addresses/" and "device_id" in (params or {}):
+            assert strict
+            meta["more"] = False
+            return [
+                {"address": "10.2.0.1/24", "assigned_object": {"device": {"id": 33}}},
+                {"address": "10.1.0.9/24", "assigned_object": {"device": {"id": 33}}},
+                {"address": "10.3.0.1/24", "assigned_object": {"device": {"id": 44}}},
+                {"address": "10.4.0.1/24", "assigned_object": {"device": {"id": 55}}},
+            ]
+        if path == "/api/ipam/fhrp-group-assignments/":
+            assert strict
+            meta["more"] = False
+            return []
+        return original_list(path, params)
+
+    eng._api_get_all.side_effect = listing
+    eng._move_tenant_ips_to_vrf = MagicMock()
+    eng._resolve_create_defaults = MagicMock()
+    eng._prefetch_primary_ips = MagicMock()
+    eng._sync_one_device = MagicMock()
+    eng._flush_cf_stamps = MagicMock()
+    # Live reads must confirm the tenant, not just the cached row.
+    eng._delete_device = MagicMock(side_effect=lambda run, row, check:
+                                   check({"tenant": {"id": 2 if row["id"] == 55 else 1},
+                                          "primary_ip4": row["primary_ip4"],
+                                          "custom_fields": row["custom_fields"]}))
+    result = eng.sync_nw_devices_protected([{"ip": "10.0.0.1"}], "lrb", ["10.1.0.0/24"])
+    assert result["status"] == "SUCCESS"
+    assert result["deleted"] == 1
+    assert {call.args[1]["id"] for call in eng._delete_device.call_args_list} == {44, 55}
+
+
+def test_protected_nw_cleanup_refuses_bad_input_and_truncated_ip_listing():
+    eng = _engine_with([], tenant_obj=_Obj(id=1))
+    for devices, tenant, cidrs in [([], "lrb", []), ([{"ip": "bad"}], "lrb", []),
+                                   ([{"ip": "10.0.0.1"}], "", []),
+                                   ([{"ip": "10.0.0.1"}], "lrb", ["bad"]),
+                                   ([{"ip": "10.0.0.1"}], "lrb", ["10.0.0.0/24"])]:
+        assert eng.sync_nw_devices_protected(devices, tenant, cidrs)["status"] == "ERROR"
+    eng.nb.tenancy.tenants.get.assert_not_called()
+
+    run = SimpleNamespace()
+    eng._api_get_all = MagicMock(side_effect=lambda path, params, meta, strict:
+                                 meta.update(more=True) or [])
+    try:
+        eng._protected_cleanup_ids(run, {"10.0.0.2": {"id": 2}}, [])
+        assert False, "truncated IP listing must fail"
+    except ValueError as exc:
+        assert "truncated" in str(exc)
+
+
+def test_protected_nw_cleanup_reports_skipped_upserts():
+    rows = [{"id": 22, "primary_ip4": {"address": "10.0.0.1/24"},
+             "custom_fields": {"discovered_from": "Network Devices"}}]
+    eng = _engine_with(rows, tenant_obj=_Obj(id=1))
+    eng._move_tenant_ips_to_vrf = MagicMock()
+    eng._resolve_create_defaults = MagicMock()
+    eng._prefetch_primary_ips = MagicMock()
+    eng._flush_cf_stamps = MagicMock()
+    eng._ip_on_vm = MagicMock(return_value=True)
+    eng._delete_device = MagicMock()
+    result = eng.sync_nw_devices_protected([{"ip": "10.0.0.2"}], "lrb", [])
+    assert result["status"] == "ERROR"
+    assert "cleanup deferred" in result["message"]
+    eng._delete_device.assert_not_called()
+
+
+def test_protected_nw_cleanup_holds_devices_with_incomplete_ip_listing():
+    eng = _engine_with([], tenant_obj=_Obj(id=1))
+    run = SimpleNamespace(note_error=MagicMock())
+    eng._api_get_all = MagicMock(side_effect=lambda path, params, meta, strict:
+                                 meta.update(more=False) or [
+        {"address": "10.0.0.3/24", "assigned_object": {"device": {"id": 3}}}])
+    safe = eng._protected_cleanup_ids(run, {"10.0.0.2": {"id": 2}, "10.0.0.3": {"id": 3}}, [])
+    assert safe == set()
+    run.note_error.assert_called_once()
+
+
+def test_strict_pagination_requires_a_complete_consistent_listing():
+    eng = NetboxEngine("http://localhost", "tok")
+
+    def response(data):
+        resp = MagicMock()
+        resp.ok = True
+        resp.json.return_value = data
+        return resp
+
+    first = {"count": 2, "results": [{"id": 1}],
+             "next": "http://localhost/api/ipam/ip-addresses/?offset=1"}
+    second = {"count": 2, "results": [{"id": 2}], "next": None}
+    eng.nb.http_session.get = MagicMock(side_effect=[response(first), response(second)])
+    assert eng._api_get_all("/api/ipam/ip-addresses/", strict=True) == [
+        {"id": 1}, {"id": 2}]
+
+    invalid_pages = [
+        [{"count": 2, "results": [{"id": 1}], "next": None}],
+        [{"count": 0, "next": None}],
+        [{"results": [], "next": None}],
+        [{"count": 0, "results": []}],
+        [{"count": True, "results": [{"id": 1}], "next": None}],
+        [first, {"count": 3, "results": [{"id": 2}], "next": None}],
+        [first, {"count": 2, "results": [{"id": 1}], "next": None}],
+    ]
+    for pages in invalid_pages:
+        eng.nb.http_session.get = MagicMock(side_effect=[response(p) for p in pages])
+        try:
+            eng._api_get_all("/api/ipam/ip-addresses/", strict=True)
+            assert False, "incomplete or inconsistent pagination must fail"
+        except ValueError:
+            pass
+
+
+def test_protected_cleanup_rejects_an_incomplete_real_paginated_response():
+    eng = _engine_with([], tenant_obj=_Obj(id=1))
+    eng._api_get_all = NetboxEngine._api_get_all.__get__(eng)
+    resp = MagicMock()
+    resp.ok = True
+    resp.json.return_value = {"count": 2, "next": None, "results": [
+        {"id": 1, "address": "10.0.0.2/24", "assigned_object": {"device": {"id": 2}}},
+    ]}
+    eng.nb.http_session.get.return_value = resp
+    try:
+        eng._protected_cleanup_ids(SimpleNamespace(), {"10.0.0.2": {"id": 2}}, [])
+        assert False, "a missing secondary address must prevent cleanup"
+    except ValueError as exc:
+        assert "Incomplete" in str(exc)
+    eng.nb.dcim.devices.get.assert_not_called()
+
+
+def test_protected_cleanup_preserves_fhrp_devices_and_rejects_unknown_assignments():
+    eng = _engine_with([], tenant_obj=_Obj(id=1))
+    run = SimpleNamespace(note_error=MagicMock())
+    assignments = [{"interface_type": "dcim.interface", "interface_id": 20,
+                    "interface": {"id": 20, "device": {"id": 2}}}]
+
+    def listing(path, params, meta, strict):
+        assert strict
+        meta["more"] = False
+        if path == "/api/ipam/ip-addresses/":
+            return [{"address": f"10.0.0.{i}/24",
+                     "assigned_object": {"device": {"id": i}}} for i in (2, 3)]
+        assert path == "/api/ipam/fhrp-group-assignments/"
+        return assignments
+
+    eng._api_get_all = MagicMock(side_effect=listing)
+    candidates = {"10.0.0.2": {"id": 2}, "10.0.0.3": {"id": 3}}
+    assert eng._protected_cleanup_ids(run, candidates, []) == {3}
+    assignments[0]["interface"] = None
+    try:
+        eng._protected_cleanup_ids(run, candidates, [])
+        assert False, "an unverified FHRP assignment must prevent cleanup"
+    except ValueError:
+        pass
+    assignments[0] = {"interface_type": "dcim.interface",
+                      "interface": {"device": {"id": 2}}}
+    try:
+        eng._protected_cleanup_ids(run, candidates, [])
+        assert False, "an FHRP assignment without an interface ID must prevent cleanup"
+    except ValueError:
+        pass
+
+
+def test_protected_nw_cleanup_never_deletes_a_refreshed_device():
+    rows = [{"id": 22, "primary_ip4": {"address": "10.0.0.1/24"},
+             "custom_fields": {"discovered_from": "Network Devices"}}]
+    eng = _engine_with(rows, tenant_obj=_Obj(id=1))
+    eng._move_tenant_ips_to_vrf = MagicMock()
+    eng._resolve_create_defaults = MagicMock()
+    eng._prefetch_primary_ips = MagicMock()
+    eng._flush_cf_stamps = MagicMock()
+    eng._sync_one_device = MagicMock(side_effect=lambda run, device: run.refreshed_ids.add(22))
+    eng._delete_device = MagicMock()
+    result = eng.sync_nw_devices_protected([{"ip": "10.0.0.2"}], "lrb", [])
+    assert result["status"] == "SUCCESS"
+    eng._delete_device.assert_not_called()
+
+
+def test_protected_nw_cleanup_does_not_delete_after_upsert_failure():
+    rows = [{"id": 22, "primary_ip4": {"address": "10.0.0.1/24"},
+             "custom_fields": {"discovered_from": "Network Devices"}}]
+    eng = _engine_with(rows, tenant_obj=_Obj(id=1))
+    eng._move_tenant_ips_to_vrf = MagicMock()
+    eng._resolve_create_defaults = MagicMock()
+    eng._prefetch_primary_ips = MagicMock()
+    eng._flush_cf_stamps = MagicMock()
+    eng._sync_one_device = MagicMock(side_effect=RuntimeError("upsert failed"))
+    eng._delete_device = MagicMock()
+    result = eng.sync_nw_devices_protected([{"ip": "10.0.0.2"}], "lrb", [])
+    assert result["status"] == "ERROR"
+    eng._delete_device.assert_not_called()
+
+
 def test_sync_devices_no_delete_when_unscoped():
     # Global sync (no tenant slug) must NOT delete even with replace=True and
     # owned devices present — mirror sync_vms's global safety contract.

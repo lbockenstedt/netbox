@@ -117,6 +117,11 @@ The NetBox Spoke integrates Lab Manager with NetBox to maintain the authoritativ
   - **Response**: `{"status": "SUCCESS", "pushed": N, "errors": N, "skipped": N, "deleted": N, "devices_total": N, "message": "..."}`
   - **Errors**: unknown tenant → `{"status": "ERROR", "message": "NetBox tenant '<slug>' not found ..."}`. Missing `discovered_from`/`mac_address` custom fields are tolerated (writes skipped, replace-delete becomes a safe no-op).
 
+- **`NETBOX_SYNC_DEVICES_PROTECTED`**
+  - **Purpose**: Sync a complete, non-empty NW feed for one tenant; preserve source-owned devices with a primary or secondary IP in a protected range, and devices with FHRP assignments. Cleanup requires complete device-IP and FHRP listings and a live tenant check.
+  - **Payload**: `{"tenant_slug": "<slug>", "devices": [{"ip": "<IPv4>", ...}], "protected_cidrs": ["<CIDR>", ...], "defaults": {...}}`. Invalid inputs return `ERROR` without syncing.
+  - **Response**: the `NETBOX_SYNC_DEVICES` result envelope; errors, skipped records or an incomplete IP listing prevent unsafe cleanup and return `ERROR`.
+
 - **`NETBOX_RESERVE_STATIC_HOSTS`**
   - **Purpose**: Marks statically addressed hosts as DHCP reservations
     (`custom_fields.mac_address` + `dhcp_reservation: true` on their NetBox

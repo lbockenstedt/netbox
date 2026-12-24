@@ -666,7 +666,7 @@ class NetboxSpoke(BaseSpoke):
         "NETBOX_UPDATE_PREFIX", "NETBOX_DELETE_PREFIX", "NETBOX_ALLOCATE_IP",
         "NETBOX_RELEASE_IP", "NETBOX_UPDATE_IP", "NETBOX_UPDATE_IP_ADDR",
         "NETBOX_DOC_VM", "NETBOX_SYNC_DHCP", "NETBOX_SYNC_VMS",
-        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_ACCESS_TRACKER",
+        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_DEVICES_PROTECTED", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_ACCESS_TRACKER",
         "NETBOX_STALENESS_SWEEP", "NETBOX_PROVISION_CUSTOM_FIELDS",
         "NETBOX_DEDUPE_DEVICES", "NETBOX_AUTORACK_SWEEP", "NETBOX_MERGE_STUB",
         "NETBOX_MIGRATE_TENANT", "NETBOX_SEED_CATALOG",
@@ -678,7 +678,7 @@ class NetboxSpoke(BaseSpoke):
     # Writes the hub/nw/cppm feeders make continuously; they must not flush the
     # list cache (user edits and config changes still do).
     _BACKGROUND_MUTATIONS = frozenset({
-        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_VMS",
+        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_DEVICES_PROTECTED", "NETBOX_SYNC_NW_DEVICE", "NETBOX_SYNC_VMS",
         "NETBOX_SYNC_DHCP", "NETBOX_SYNC_ACCESS_TRACKER", "NETBOX_STALENESS_SWEEP",
         "NETBOX_AUTORACK_SWEEP", "NETBOX_SYNC_CABLE", "NETBOX_SYNC_LLDP",
         "NETBOX_NORMALIZE_DEVICE_NAMES", "NETBOX_RESERVE_STATIC_HOSTS",
@@ -940,7 +940,7 @@ class NetboxSpoke(BaseSpoke):
         "NETBOX_GET_RACKS", "NETBOX_GET_TENANTS", "NETBOX_GET_TENANT_GROUPS",
         "NETBOX_LIST_STUBS", "NETBOX_COUNT"})
     _SHARED_RUNS = frozenset({
-        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_NW_DEVICE", "NETBOX_AUTORACK_SWEEP",
+        "NETBOX_SYNC_DEVICES", "NETBOX_SYNC_DEVICES_PROTECTED", "NETBOX_SYNC_NW_DEVICE", "NETBOX_AUTORACK_SWEEP",
         "NETBOX_STALENESS_SWEEP", "NETBOX_RESERVE_STATIC_HOSTS",
         "NETBOX_REPLACE_RESERVATION_MAC"})
     _READ_REUSE_S = 10.0
@@ -1459,6 +1459,15 @@ class NetboxSpoke(BaseSpoke):
                 tenant_slug=data.get("tenant_slug", ""),
                 replace=bool(data.get("replace", False)),
                 source_of_truth=data.get("source_of_truth", "external"),
+            )
+
+        if normalized == "NETBOX_SYNC_DEVICES_PROTECTED":
+            return await self._run_sync(
+                self.engine.sync_nw_devices_protected,
+                devices=data.get("devices"),
+                tenant_slug=data.get("tenant_slug"),
+                protected_cidrs=data.get("protected_cidrs"),
+                defaults=data.get("defaults", {}),
             )
 
         # Discovered device sync.
