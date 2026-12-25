@@ -683,7 +683,7 @@ class IpamMixin:
                 inherited_id = getattr(inherited, "id", None)
                 if inherited_id is not None:
                     payload["tenant"] = inherited_id
-                    vrf_id = self._vrf_id_for_tenant(inherited_id)
+                    vrf_id = self._vrf_id_for_tenant_slug(inherited_id)
             # The address lives in the prefix's own VRF; fall back to the
             # tenant's VRF only for a global-table prefix.
             pfx_vrf = self._obj_vrf_id(prefix_obj)
