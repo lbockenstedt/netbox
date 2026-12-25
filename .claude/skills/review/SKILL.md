@@ -72,9 +72,19 @@ example `<session folder>/files/review/<repo>`).
    > git repo at `<repo path>`; read any file there to check a claim before
    > rejecting on it. Reply with only the JSON object the prompt asks for.
 
-   Optional local/free preparatory passes may use these same prompts. They
-   follow step 6's progress rule, but never replace the frontier approvals
-   normally required before a push.
+   **Local preliminary review is optional:**
+   In any interactive harness, including Claude, Copilot and agy, the
+   session may offer the user an opt-in when an eligible local LLM worker
+   is available. A local review is never required, including when no worker
+   is available or the user declines. User preferences determine the local
+   model or endpoint; this does not change AB's saved routing or impose a
+   local-review requirement on AB.
+
+   Shared policy still requires both final frontier approvals at 0.90 or
+   more, the spend gate and paid review limits. Sensitive diffs must never
+   reach third-party free endpoints. A preliminary pass never substitutes
+   for final approval. When enabled locally, use the same AB prompts and
+   follow step 6's progress rule.
 
    Pick the model:
    - First the `review.ladder` model (cheap), as a filter. Fix its real
@@ -199,7 +209,8 @@ example `<session folder>/files/review/<repo>`).
      record it under "Known follow-ups" in the commit message and as a
      GitHub issue, then go to step 7.
 6. Stop stalled loops; limit paid/cloud rounds, not useful local work.
-   - **Local/free review and remediation:** no numeric round ceiling while
+   - **Optional locally configured preliminary review and free remediation:**
+     no numeric round ceiling while
      there is measurable progress: verified findings resolved, newly
      passing relevant regression tests, or improved review results. Stop
      and report when stuck, repeating findings without verified fixes, or
@@ -221,8 +232,9 @@ example `<session folder>/files/review/<repo>`).
      panels must still Approve at 0.90 or more for a normal push: unlimited
      useful local preparation does not lower that bar.
 
-   If the frontier reviewer still fails after a re-run, stop and report that the reviewers could not
-   run (model, auth or tool error), not a finding.
+   If the frontier reviewer still fails after a re-run, queue or stop and
+   report that the reviewers could not run (model, auth or tool error), not a
+   finding or a pass.
 7. Push only once both panels pass, unless a human explicitly overrides the
    review gate for this change after being told the missing approvals and
    open findings (fleet rule 1.5). Record that permission and the findings
