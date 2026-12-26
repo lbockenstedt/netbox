@@ -12,8 +12,8 @@ trigger: always_on
 ## The main session coordinates; cheap or local workers code
 
 Models and effort come from the fleet policy, `.github/model-policy.json`.
-Interactive sessions use local or free resources first, then fall back to the
-cloud coding ladder defined in the policy. Specialist checklists live in
+Coding, scouting and remediation use local or free resources first, then
+fall back to the cloud coding ladder. Specialist checklists live in
 `.github/agents/`, and step-by-step skill runbooks are registered in
 `.agents/skills.json`.
 
@@ -23,36 +23,90 @@ and test command), reviewing every diff, running the tests and smoke checks,
 commits and pushes, live production actions, and answers the user is waiting
 on. It does not write routine code itself beyond the 5-line exception below.
 
-### Local resources first; cloud ladder is a fallback
+### Free / local resources first; cloud ladder is a fallback (explicit human bypass only)
 
-For interactive sessions, fleet rule 1.10 takes precedence: use suitable local
-or free resources before paid cloud, even when they take longer.
+For every interactive session (in any AI harness) and for
+AppBuilder (AB), fleet rule 1.10 is a **hard pre-cloud gate for coding,
+scouting and remediation**: always try free / zero-cost resources first —
+OpenRouter `:free` (Nemotron priority, for
+non-sensitive work only), configured private local or remote Ollama GPUs, and
+the private Lab Manager LLM pool — before spending paid cloud tokens on those
+tasks, even when they take longer. Preliminary reviewer selection is a local
+setting, not a shared prerequisite for cloud review.
+
+- **Mandatory pre-task check:** Before starting any non-trivial coding,
+  scouting, or remediation task (beyond trivial 1–2 call lookups or the 5-line
+  coordinator exception below), verify free-tier availability on the current
+  host/pool and confirm the free tier runs first.
+- **Sensitive diffs stay private (fleet rule 5.2):** Never send security,
+  auth, tenant, or credential diffs to third-party free endpoints (such as
+  OpenRouter `:free`). Use only private zero-cost endpoints (the private
+  Lab Manager LLM pool or a private Ollama GPU), or keep the task on the
+  coordinator / private review path when no private free endpoint fits.
+- **Explicit exits & human bypass only:** Never skip the free tier unless one
+  of these exits holds: (a) the free pass completed cleanly; (b) the free pass
+  stalled with no measurable progress on remaining findings; (c) the task class
+  is unsuitable for free/local offloading (below); (d) every eligible free endpoint is
+  verified offline or exhausted; or (e) a human explicitly instructs a bypass
+  for that task (for example, *"Bypass the free models and use `<model>`"*).
+  Naming a cloud coding model (such as *"use `<model>` to code"*) only selects
+  which cloud model runs **after** the free pass finishes — it never
+  authorizes skipping the free pass.
+- **Strict per-GPU concurrency = 1:** Send at most **1 request at a time** to
+  any single Ollama GPU host; overflow parallel non-sensitive work to
+  OpenRouter `:free` (Nemotron first) and the Lab Manager LLM pool.
+- **Check the GPU lock before sending work:** Before sending work to any
+  Ollama GPU host (directly or through a proxy), read the advisory lock
+  file `~/.gpu-lock.json`. If it exists, the holder differs from you, and
+  its `heartbeat` is newer than `stale_after_minutes` ago, wait or queue
+  instead of sending — local read-only work is fine meanwhile; re-check
+  every ~2 minutes. A stale heartbeat means the holder died; it is safe
+  to take over. Touch `heartbeat` on each activity while you hold the
+  lock, and delete the file when done. Why: two sessions' large prompts
+  evict each other's prefix cache on the single compute slot, and an
+  HTTP 500 can orphan work in it, starving every other session's tool
+  calls for minutes.
+- **AB parity:** AB coding retains the zero-cost-first workflow
+  (`openrouter_free_first` → Lab Manager LLM pool, see `ab/docs/ab.md` and
+  `lm/docs/llm.md`) and never bypasses free models to paid cloud unless a
+  human overrides settings in AB; AB coding climbs to paid cloud only on
+  normal progression, free-tier stall (`free_stall_limit`), or when all
+  eligible free endpoints are unavailable/exhausted.
+- **Reviewer settings stay local:** Workstation/user preferences and AB's
+  saved application settings determine whether private/local preliminary
+  reviewers run and which models/endpoints they use. Shared GitHub rules and
+  model policy do not prescribe those reviewers or override AB's saved routing.
 
 - `local-coder`: fully scoped mechanical edits and focused tests.
 - `local-docs`: prose and comments from supplied, verified facts.
 - `local-scout`: substantial bounded read-only searches.
 - `local-summarizer`: long logs/JSON and commit/PR intent drafts.
 
-Discover and use the local models available on the current host (for example
-via live `GET /api/tags` on the local Ollama endpoint or configured private
-model pool), rather than hard-coding one machine's host addresses or model
-IDs into shared repos. Keep model thinking disabled for local coding/tool
-loops, and never pin local models with a long or negative `keep_alive`. Keep
-local inputs small and precise; the number of named files alone is not a
-reason to bypass local after the change is fully scoped.
+Discover and use the local/remote GPU models available on the current host
+(for example via live `GET /api/tags` on configured Ollama endpoints or the
+private Lab Manager LLM pool), rather than hard-coding one machine's host
+addresses or model IDs into shared repos. Keep model thinking disabled for
+local coding/tool loops, and never pin local models with a long or negative
+`keep_alive`. Keep local inputs small and precise; the number of named files
+alone is not a reason to bypass local after the change is fully scoped.
 
-Do not offload dense new parsing specifications, security, auth, tenant or
-credential work, design/cross-service diagnosis, live operations, or final
-pre-push reviews to local models. The coordinator keeps its duties above and
-the 5-line exception below.
+Do not offload dense new parsing specifications, security/auth/tenant/credential
+implementation, design/cross-service diagnosis, live operations, or final frontier
+pre-push attestation to local models. An optional read-only preliminary review,
+enabled by local preferences or application settings, never substitutes for
+final approval or takes over the coordinator's duties. Sensitive diffs stay
+private. The 5-line exception below is unchanged.
 
-Try a suitable local model once. If local work is unsuitable, unavailable on
-the current host or pool, or the attempt is unusable, state the specific
-reason and check the spend gate before cloud dispatch. Do not loop on a
-failed local attempt or start services/install models to make it work. Run
-local work in the background alongside independent work, review every diff,
-and record every result. AB's cloud routing and review thresholds do not
-change.
+For coding, scouting and remediation, try suitable free/local models until the
+pass is clean, progress stalls, or every eligible free endpoint is verified
+unavailable/exhausted. If free/local work is unsuitable, unavailable on the
+current host or pool, or stalled,
+state the specific reason and check the spend gate before cloud dispatch. Do
+not loop endlessly on a stuck attempt or start services/install models to
+make it work. Run free/local work in the background alongside independent
+work, review every diff, and record every result. Cloud review round caps
+(interactive `review` skill step 6; AB `pr_auto_remediate_max_attempts`) and
+the 0.90 approval threshold do not change.
 
 When cloud coding is needed, use the policy's `coding.ladder`, cheapest cloud
 rung first:
@@ -157,14 +211,29 @@ finding. Never write your own review prompt: the `review` skill uses AB's own
 prompts, rules, and specialist checklists via `ab/scripts/local_review.py`, so
 local reviews and AB never drift.
 
-Each panel gets ONE reviewer at a time from the `review` section of
-`.github/model-policy.json`: the cheap model first as a filter, then a
-frontier model of another vendor, whose `Approve` at `0.90` or more normally
-gates the push. Optional local/free preparatory passes have no fixed round
-ceiling while making progress, but never replace the frontier approval. An
-override is not an automated AB approval and does not change AB's review bar,
+Normally Panel 1 is skeptical; Panel 2 is state-logic and runs only after
+Panel 1 passes. Each panel gets ONE reviewer at a time from the `review`
+section of `.github/model-policy.json`: the cheap model first as a filter,
+then a frontier model of another vendor. Only a frontier `Approve` at `0.90`
+or more passes a panel; a cheap or local verdict never passes a panel alone.
+No verdict is not a pass: retry; if a frontier verdict remains unavailable,
+queue/stop.
+
+In any interactive harness, a session may offer the user an opt-in to a
+preliminary local review when an eligible
+local LLM worker is available. Such a review is never required, including
+when no worker is available or the user declines. This interactive guidance
+does not change AB's saved application settings or impose a local review on AB.
+An override is not an automated AB approval and does not change AB's review bar,
 smoke, CI, or branch protections. When AB's review changes, change it in `ab`
 (`pr_review.py`, `fix_engine.py`), not here.
+
+## Name PRs and branches by what they change
+
+Every PR title is a brief, specific summary of the feature or fix it delivers —
+what it changes and why — never a generic label ("fix", "update", "changes",
+"misc"). Branch names use descriptive slugs that reflect the change
+(`fix/<slug>`, `feat/<slug>`, `chore/<slug>`), not dates or numbers alone.
 
 Fleet rules (`AGENTS.md`), operating rules (`.github/ai-rules.md`), specialist
 agents (`.github/agents/`), and skills are synced from `lm`, never edited in
