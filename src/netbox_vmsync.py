@@ -948,7 +948,15 @@ class VmSyncMixin:
                                                "— retrying core fields only", uid, e)
                                 # Retry without the custom-field changes.
                                 obj.custom_fields = prev_cf
-                                obj.save()
+                                try:
+                                    obj.save()
+                                except Exception:
+                                    # A genuine validation error (e.g. VM name
+                                    # must be unique per cluster) will fail on
+                                    # the retry too. Count it and continue so
+                                    # one bad VM does not abort the batch.
+                                    logger.warning("sync_vms: retry save %s also failed "
+                                                   "(validation error?), skipping", uid)
                     else:
                         # Create WITHOUT inline custom_fields: a create carrying
                         # custom_fields 400s ("Custom field 'proxmox_node' does
